@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Smoke tests against the LIVE Rex server, in a throwaway session labelled
+# "spike-rex-worktree-ops" (destroyed on exit). Everything lives under
+# ~/.cache/rex-worktree-ops-test (never /tmp). No prompt (rex.ui) is exercised:
+# every action is given its arguments. No browser is opened.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CACHE="$HOME/.cache/rex-worktree-ops-test"
+export TMPDIR="$CACHE/tmp"
+export REX_WORKTREE_OPS_DIR="$ROOT"
+INIT="$ROOT/test/smoke_init.lua"
+LABEL="spike-rex-worktree-ops"
+PASS=0; FAIL=0
+
+ok()   { PASS=$((PASS+1)); echo "ok   - $1"; }
+bad()  { FAIL=$((FAIL+1)); echo "FAIL - $1"; [ -n "${2:-}" ] && echo "       $2"; }
+check() { # check DESC CMD...
+  local d="$1"; shift
+  if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi
+}
+jget() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); 
+for k in sys.argv[1].split("."): d=d[k]
+print(d)' "$1"; }
+
+cleanup() {
+  rex forward close --all --session "$LABEL" >/dev/null 2>&1
+  rex session kill "$LABEL" >/dev/null 2>&1
+  rm -rf "$CACHE/repo" "$CACHE/origin.git" "$CACHE/worktrees" "$CACHE/data"
+}
+trap cleanup EXIT
+
+# Fresh state. Only paths under $CACHE are removed.
+rm -rf "$CACHE/repo" "$CACHE/origin.git" "$CACHE/worktrees" "$CACHE/data"
+mkdir -p "$TMPDIR"
+
+# Throwaway repo with an origin (bare) so upstream logic is real.
+G="git -c user.email=t@example.invalid -c user.name=test"
+git init -q --bare -b main "$CACHE/origin.git"
+git clone -q "$CACHE/origin.git" "$CACHE/repo" 2>/dev/null
+( cd "$CACHE/repo" && git checkout -q -b main && echo hi > a.txt && git add a.txt \
+  && $G commit -q -m init && git push -q -u origin main && git remote set-head origin main ) >/dev/null 2>&1
+# A fake GitHub PR ref on origin.
+( cd "$CACHE/repo" && git push -q origin HEAD:refs/pull/7/head ) >/dev/null 2>&1
+
+check "rex config check passes" bash -c "cd '$ROOT' && rex config check '$INIT' | grep -q 'actions: 4' && ! rex config check '$INIT' | grep -q '^error'"
+
+rex new "$LABEL" --json -- sleep 3000 >"$CACHE/session.json" 2>&1 || { echo "cannot create session"; exit 1; }
+SID="$(jget session_id <"$CACHE/session.json")"
+run() { local act="$1"; shift; rex do "$INIT" -s "$SID" --action "$act" "$@" 2>&1; }
+
+# 1. new worktree: branch feat/one
+OUT="$(run worktree_new repo="$CACHE/repo" branch=feat/one focus=false)"
+echo "$OUT"
+[ "$(echo "$OUT" | jget slug)" = "feat-one" ] && ok "new: slug feat-one" || bad "new: slug" "$OUT"
+[ "$(echo "$OUT" | jget port_base)" = "43200" ] && ok "new: first port block 43200" || bad "new: port block"
+[ "$(echo "$OUT" | jget db_name)" = "wt_feat_one" ] && ok "new: db name" || bad "new: db name"
+check "new: worktree dir exists" test -e "$CACHE/worktrees/feat-one/.git"
+check "new: registry written" test -s "$CACHE/data/registry.json"
+BLOCKS="$(rex block ls -s "$SID" 2>&1)"
+for r in agent dev tests; do
+  echo "$BLOCKS" | grep -q "wt.feat-one.$r" && ok "new: pane label wt.feat-one.$r" || bad "new: pane label $r" "$BLOCKS"
+done
+
+# 2. env injected into panes (tests pane is an interactive shell)
+sleep 1.5
+rex block send -s "$SID" -b wt.feat-one.tests 'printenv PORT_BASE DB_NAME DATABASE_URL REDIS_DB WORKTREE_PATH
+' >/dev/null 2>&1
+sleep 1
+CAP="$(rex capture -s "$SID" -b wt.feat-one.tests --trim 2>&1)"
+echo "$CAP" | grep -q '^43200$' && ok "env: PORT_BASE in pane" || bad "env: PORT_BASE" "$CAP"
+echo "$CAP" | grep -q '^wt_feat_one$' && ok "env: DB_NAME in pane" || bad "env: DB_NAME"
+echo "$CAP" | grep -q 'postgres://localhost/wt_feat_one' && ok "env: templated DATABASE_URL" || bad "env: DATABASE_URL"
+echo "$CAP" | grep -q "$CACHE/worktrees/feat-one" && ok "env: cwd/WORKTREE_PATH honoured" || bad "env: WORKTREE_PATH"
+
+# 3. second worktree gets the next block
+OUT2="$(run worktree_new repo="$CACHE/repo" branch=feat/two focus=false)"
+[ "$(echo "$OUT2" | jget port_base)" = "43210" ] && ok "new: second block 43210" || bad "new: second block" "$OUT2"
+
+# 4. ports view: live ports from the dev pane must be inside the block
+sleep 1
+P="$(run worktree_ports slug=feat-one interactive=false)"
+echo "$P"
+[ "$(echo "$P" | jget worktrees.0.live.dev.ports.0)" = "43200" ] && ok "ports: dev pane listening on 43200" || bad "ports: live dev port"
+
+# 5. preview
+V="$(run worktree_preview slug=feat-one open=false)"
+echo "$V"
+URL="$(echo "$V" | jget url 2>/dev/null)"
+[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$URL")" = "200" ] && ok "preview: forwarded URL answers 200" || bad "preview: curl $URL"
+V2="$(run worktree_preview slug=feat-one open=false)"
+[ "$(echo "$V2" | jget url 2>/dev/null)" = "$URL" ] && ok "preview: second call reuses the forward" || bad "preview: reuse" "$V2"
+
+# 6. teardown refusals
+echo dirty > "$CACHE/worktrees/feat-one/dirty.txt"
+T="$(run worktree_teardown slug=feat-one yes=true)"; RC=$?
+echo "$T" | grep -qi "refusing" && ok "teardown: refuses dirty worktree" || bad "teardown: dirty" "$T"
+check "teardown: refused worktree still there" test -e "$CACHE/worktrees/feat-one/dirty.txt"
+rm -f "$CACHE/worktrees/feat-one/dirty.txt"
+
+( cd "$CACHE/worktrees/feat-two" && echo x > b.txt && git add b.txt && $G commit -q -m work ) >/dev/null 2>&1
+T="$(run worktree_teardown slug=feat-two yes=true)"
+echo "$T" | grep -qi "unpushed" && ok "teardown: refuses unpushed commits (no upstream)" || bad "teardown: unpushed" "$T"
+
+# 7. teardown succeeds: feat-one (clean, nothing unique) with a live forward
+T="$(run worktree_teardown slug=feat-one yes=true)"
+echo "$T"
+[ "$(echo "$T" | jget freed.port_base 2>/dev/null)" = "43200" ] && ok "teardown: freed 43200" || bad "teardown: freed" "$T"
+check "teardown: worktree dir removed" test ! -e "$CACHE/worktrees/feat-one"
+rex block ls -s "$SID" 2>&1 | grep -q "wt.feat-one" && bad "teardown: panes still present" || ok "teardown: panes closed"
+rex forward ls --json -s "$SID" 2>&1 | grep -q 43200 && bad "teardown: forward still open" || ok "teardown: forward closed"
+grep -q feat-one "$CACHE/data/registry.json" && bad "teardown: registry entry remains" || ok "teardown: registry entry removed"
+
+# 8. pushed work may be torn down; freed block is reused
+( cd "$CACHE/worktrees/feat-two" && git push -q -u origin feat/two ) >/dev/null 2>&1
+T="$(run worktree_teardown slug=feat-two yes=true)"
+[ "$(echo "$T" | jget freed.port_base 2>/dev/null)" = "43210" ] && ok "teardown: pushed branch accepted" || bad "teardown: pushed" "$T"
+
+# 9. PR checkout (fake pull/7/head ref) reuses the lowest free block
+N="$(run worktree_new repo="$CACHE/repo" pr=7 focus=false)"
+echo "$N"
+[ "$(echo "$N" | jget branch)" = "pr-7" ] && [ "$(echo "$N" | jget port_base)" = "43200" ] && ok "new: PR 7 -> pr-7, block 43200 reused" || bad "new: PR" "$N"
+run worktree_teardown slug=pr-7 yes=true >/dev/null
+
+echo
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]
