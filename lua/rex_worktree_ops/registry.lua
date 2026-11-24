@@ -53,13 +53,13 @@ function M.listening_ports()
   -- docs: reference/lua rex.exec
   local r = rex.exec({ "ss", "-H", "-ltn" })
   local set = {}
-  if not r or not r.ok then return set, false end
+  if not r or not r.ok then return set end
   for line in r.stdout:gmatch("[^\n]+") do
     local local_addr = line:match("^%S+%s+%S+%s+%S+%s+(%S+)")
     local port = local_addr and local_addr:match(":(%d+)$")
     if port then set[tonumber(port)] = true end
   end
-  return set, true
+  return set
 end
 
 -- Lowest free block index whose ports are neither registered nor listening.

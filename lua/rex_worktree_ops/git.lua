@@ -15,7 +15,6 @@ local function git(cfg, dir, argv)
   r.stderr = (r.stderr or ""):gsub("%s+$", "")
   return r
 end
-M.run = git
 
 -- Main repository root for any directory inside a repo or one of its worktrees.
 function M.main_repo(cfg, dir)
