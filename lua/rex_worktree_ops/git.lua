@@ -1,6 +1,8 @@
 -- Thin wrappers over the git CLI via rex.exec (no shell, no quoting).
--- Every call is bounded by cfg.git_timeout so an action stays inside the 30s
--- limit for config-file actions (docs: customize/actions, reference/lua).
+-- Every call is bounded by cfg.git_timeout (seconds, PER CALL). That bound does
+-- NOT keep a whole action inside the 30s limit for config-file actions
+-- (docs: customize/actions): worktree_new chains several calls, so the total
+-- is unbounded by config. See README "Limitations".
 local M = {}
 
 local function git(cfg, dir, argv)
@@ -22,15 +24,17 @@ function M.main_repo(cfg, dir)
   return (r.stdout:gsub("/%.git/?$", ""))
 end
 
--- Ref new branches start from: config, origin/HEAD, main, master, HEAD.
+-- Ref new branches start from: config, origin/HEAD, main, master. Returns nil
+-- when none exists (e.g. default branch "trunk" and no origin/HEAD): never the
+-- literal "HEAD", because a base of HEAD makes every ancestor test pass.
 function M.base_ref(cfg, repo)
-  if cfg.base_ref then return cfg.base_ref end
+  if cfg.base_ref and cfg.base_ref ~= "HEAD" then return cfg.base_ref end
   local r = git(cfg, repo, { "symbolic-ref", "--short", "refs/remotes/origin/HEAD" })
   if r.ok and r.stdout ~= "" then return r.stdout end
   for _, b in ipairs({ "main", "master" }) do
     if git(cfg, repo, { "rev-parse", "--verify", "--quiet", "refs/heads/" .. b }).ok then return b end
   end
-  return "HEAD"
+  return nil
 end
 
 -- Local branches plus origin branches that have no local twin.
@@ -83,16 +87,34 @@ function M.dirty(cfg, path)
   return true, n .. " changed or untracked path(s)"
 end
 
+-- Gitignored paths in the worktree (.env, local DB files, node_modules...).
+-- `git status --porcelain` omits them and `git worktree remove` deletes them
+-- without --force, so teardown must list them. Returns list (maybe empty) or nil, err.
+function M.ignored(cfg, path)
+  local r = git(cfg, path, { "ls-files", "--others", "--ignored", "--exclude-standard", "--directory" })
+  if not r.ok then return nil, r.stderr end
+  local list = {}
+  for line in r.stdout:gmatch("[^\n]+") do list[#list + 1] = line end
+  return list
+end
+
 -- Unpushed commits. Returns bool, reason. With no upstream (rev-list exits 128)
--- the work counts as unpushed unless HEAD is already contained in base.
-function M.unpushed(cfg, path, base)
+-- the work counts as unpushed unless the worktree's HEAD commit is contained in
+-- `base`, tested in the MAIN repo (never against the worktree's own HEAD).
+-- A missing base (nil or "HEAD") means unpushed.
+function M.unpushed(cfg, path, repo, base)
   local r = git(cfg, path, { "rev-list", "--count", "@{u}..HEAD" })
   if r.ok then
     local n = tonumber(r.stdout) or 0
     if n > 0 then return true, n .. " commit(s) ahead of upstream" end
     return false
   end
-  if git(cfg, path, { "merge-base", "--is-ancestor", "HEAD", base }).ok then return false end
+  if not base or base == "" or base == "HEAD" then
+    return true, "no upstream and no base ref is recorded (set base_ref)"
+  end
+  local head = git(cfg, path, { "rev-parse", "--verify", "HEAD" })
+  if not head.ok or head.stdout == "" then return true, "cannot resolve HEAD" end
+  if git(cfg, repo, { "merge-base", "--is-ancestor", head.stdout, base }).ok then return false end
   return true, "no upstream and HEAD is not contained in " .. base
 end
 
