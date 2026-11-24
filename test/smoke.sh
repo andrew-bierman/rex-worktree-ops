@@ -26,12 +26,12 @@ print(d)' "$1"; }
 cleanup() {
   rex forward close --all --session "$LABEL" >/dev/null 2>&1
   rex session kill "$LABEL" >/dev/null 2>&1
-  rm -rf "$CACHE/repo" "$CACHE/origin.git" "$CACHE/worktrees" "$CACHE/data"
+  rm -rf "$CACHE/repo" "$CACHE/origin.git" "$CACHE/worktrees" "$CACHE/data" "$CACHE/dofile" "$CACHE/trunk"
 }
 trap cleanup EXIT
 
 # Fresh state. Only paths under $CACHE are removed.
-rm -rf "$CACHE/repo" "$CACHE/origin.git" "$CACHE/worktrees" "$CACHE/data"
+rm -rf "$CACHE/repo" "$CACHE/origin.git" "$CACHE/worktrees" "$CACHE/data" "$CACHE/dofile" "$CACHE/trunk"
 mkdir -p "$TMPDIR"
 
 # Throwaway repo with an origin (bare) so upstream logic is real.
@@ -45,6 +45,11 @@ git clone -q "$CACHE/origin.git" "$CACHE/repo" 2>/dev/null
 
 check "rex config check passes" bash -c "cd '$ROOT' && rex config check '$INIT' | grep -q 'actions: 4' && ! rex config check '$INIT' | grep -q '^error'"
 
+# dofile install must work with no REX_WORKTREE_OPS_DIR and a cwd that is not the repo.
+mkdir -p "$CACHE/dofile"
+printf 'dofile("%s/init.lua").setup{ data_dir = "%s/data" }\n' "$ROOT" "$CACHE" > "$CACHE/dofile/init.lua"
+check "dofile install finds itself (no REX_WORKTREE_OPS_DIR)" bash -c "cd '$CACHE/dofile' && env -u REX_WORKTREE_OPS_DIR rex config check '$CACHE/dofile/init.lua' | grep -q 'actions: 4'"
+
 rex new "$LABEL" --json -- sleep 3000 >"$CACHE/session.json" 2>&1 || { echo "cannot create session"; exit 1; }
 SID="$(jget session_id <"$CACHE/session.json")"
 run() { local act="$1"; shift; rex do "$INIT" -s "$SID" --action "$act" "$@" 2>&1; }
@@ -53,6 +58,7 @@ run() { local act="$1"; shift; rex do "$INIT" -s "$SID" --action "$act" "$@" 2>&
 OUT="$(run worktree_new repo="$CACHE/repo" branch=feat/one focus=false)"
 echo "$OUT"
 [ "$(echo "$OUT" | jget slug)" = "feat-one" ] && ok "new: slug feat-one" || bad "new: slug" "$OUT"
+echo "$OUT" | grep -q "ephemeral range" && ok "new: warns that 43200 overlaps the ephemeral range" || bad "new: ephemeral warning"
 [ "$(echo "$OUT" | jget port_base)" = "43200" ] && ok "new: first port block 43200" || bad "new: port block"
 [ "$(echo "$OUT" | jget db_name)" = "wt_feat_one" ] && ok "new: db name" || bad "new: db name"
 check "new: worktree dir exists" test -e "$CACHE/worktrees/feat-one/.git"
@@ -83,6 +89,34 @@ P="$(run worktree_ports slug=feat-one interactive=false)"
 echo "$P"
 [ "$(echo "$P" | jget worktrees.0.live.dev.ports.0)" = "43200" ] && ok "ports: dev pane listening on 43200" || bad "ports: live dev port"
 
+# 4b. ports outside the block are flagged
+rex block send -s "$SID" -b wt.feat-one.tests 'python3 -m http.server 45555 --bind 127.0.0.1 >/dev/null 2>&1 &
+' >/dev/null 2>&1
+sleep 1.5
+P="$(run worktree_ports slug=feat-one interactive=false)"
+[ "$(echo "$P" | jget worktrees.0.outside_block.0 2>/dev/null)" = "45555" ] && ok "ports: flags 45555 as outside the block" || bad "ports: outside_block" "$P"
+rex block send -s "$SID" -b wt.feat-one.tests 'kill %1
+' >/dev/null 2>&1
+
+# 4c. allocator skips a block with a listener (ss): occupy 43220, the next free block
+python3 -m http.server 43220 --bind 127.0.0.1 >/dev/null 2>&1 &
+LPID=$!
+sleep 1
+S="$(run worktree_new repo="$CACHE/repo" branch=feat/skip focus=false)"
+[ "$(echo "$S" | jget port_base 2>/dev/null)" = "43230" ] && ok "new: allocator skipped listening block 43220" || bad "new: ss skip" "$S"
+kill "$LPID" 2>/dev/null
+run worktree_teardown slug=feat-skip yes=true >/dev/null
+
+# 4d. repo derived from the pane's working directory (no repo= arg)
+# The test shell has no shell integration, so the pane's pwd is empty until it
+# reports one with OSC 7 (the file:// form real shells emit; also tests the decoding).
+rex block send -s "$SID" -b wt.feat-two.tests 'printf "\033]7;file://localhost%s\007" "$PWD"
+' >/dev/null 2>&1
+sleep 1
+W="$(rex do "$INIT" -s "$SID" -b wt.feat-two.tests --action worktree_new branch=feat/fromcwd focus=false 2>&1)"
+[ "$(echo "$W" | jget slug 2>/dev/null)" = "feat-fromcwd" ] && ok "new: repo derived from pane cwd" || bad "new: pwd-derived repo" "$W"
+run worktree_teardown slug=feat-fromcwd yes=true >/dev/null
+
 # 5. preview
 V="$(run worktree_preview slug=feat-one open=false)"
 echo "$V"
@@ -101,6 +135,33 @@ rm -f "$CACHE/worktrees/feat-one/dirty.txt"
 ( cd "$CACHE/worktrees/feat-two" && echo x > b.txt && git add b.txt && $G commit -q -m work ) >/dev/null 2>&1
 T="$(run worktree_teardown slug=feat-two yes=true)"
 echo "$T" | grep -qi "unpushed" && ok "teardown: refuses unpushed commits (no upstream)" || bad "teardown: unpushed" "$T"
+
+# 6b. gitignored files are listed and block removal unless discard_ignored=true
+EXCL="$(git -C "$CACHE/worktrees/feat-one" rev-parse --path-format=absolute --git-path info/exclude)"
+echo ".env" >> "$EXCL"
+echo SECRET > "$CACHE/worktrees/feat-one/.env"
+T="$(run worktree_teardown slug=feat-one yes=true)"
+echo "$T" | grep -qi "gitignored" && ok "teardown: refuses with gitignored .env" || bad "teardown: ignored" "$T"
+check "teardown: .env survived the refusal" test -e "$CACHE/worktrees/feat-one/.env"
+rm -f "$CACHE/worktrees/feat-one/.env"
+
+# 6c. unpushed work is caught when the base cannot be found (default branch "trunk")
+git init -q -b trunk "$CACHE/trunk" && ( cd "$CACHE/trunk" && echo hi > a && git add a && $G commit -q -m init ) >/dev/null 2>&1
+TN="$(run worktree_new repo="$CACHE/trunk" branch=feat/t focus=false)"
+echo "$TN" | grep -qi "no base ref" && ok "new: no base ref fails instead of using HEAD" || bad "new: no base" "$TN"
+TN="$(run worktree_new repo="$CACHE/trunk" branch=feat/t base=trunk focus=false)"
+( cd "$CACHE/worktrees/feat-t" && echo x > b && git add b && $G commit -q -m work ) >/dev/null 2>&1
+T="$(run worktree_teardown slug=feat-t yes=true)"
+echo "$T" | grep -qi "unpushed" && ok "teardown: unpushed commit caught against entry.base" || bad "teardown: trunk unpushed" "$T"
+( cd "$CACHE/worktrees/feat-t" && git reset -q --hard HEAD~1 ) >/dev/null 2>&1
+run worktree_teardown slug=feat-t yes=true >/dev/null
+
+# 6d. worktree directory deleted by hand
+run worktree_new repo="$CACHE/repo" branch=feat/gone focus=false >/dev/null
+rm -rf "$CACHE/worktrees/feat-gone"
+T="$(run worktree_teardown slug=feat-gone yes=true)"
+[ "$(echo "$T" | jget slug 2>/dev/null)" = "feat-gone" ] && ok "teardown: directory deleted by hand" || bad "teardown: hand-deleted dir" "$T"
+git -C "$CACHE/repo" worktree prune
 
 # 7. teardown succeeds: feat-one (clean, nothing unique) with a live forward
 T="$(run worktree_teardown slug=feat-one yes=true)"
