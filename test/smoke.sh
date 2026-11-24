@@ -10,7 +10,7 @@ CACHE="$HOME/.cache/rex-worktree-ops-test"
 export TMPDIR="$CACHE/tmp"
 export REX_WORKTREE_OPS_DIR="$ROOT"
 INIT="$ROOT/test/smoke_init.lua"
-LABEL="spike-rex-worktree-ops"
+LABEL="${SMOKE_LABEL:-spike-rex-worktree-ops}"
 PASS=0; FAIL=0
 
 ok()   { PASS=$((PASS+1)); echo "ok   - $1"; }
@@ -182,6 +182,23 @@ N="$(run worktree_new repo="$CACHE/repo" pr=7 focus=false)"
 echo "$N"
 [ "$(echo "$N" | jget branch)" = "pr-7" ] && [ "$(echo "$N" | jget port_base)" = "43200" ] && ok "new: PR 7 -> pr-7, block 43200 reused" || bad "new: PR" "$N"
 run worktree_teardown slug=pr-7 yes=true >/dev/null
+
+# 10. PR head NOT on main: teardown accepts an untouched PR checkout, and a
+# kept pr-8 follows a force-pushed PR on the next worktree_new.
+( cd "$CACHE/repo" && git checkout -q -b prsrc && echo p1 > p.txt && git add p.txt && $G commit -q -m p1 \
+  && git push -q origin HEAD:refs/pull/8/head && git checkout -q main ) >/dev/null 2>&1
+N="$(run worktree_new repo="$CACHE/repo" pr=8 focus=false)"
+[ "$(echo "$N" | jget branch)" = "pr-8" ] && ok "new: PR 8 (head not on main)" || bad "new: PR 8" "$N"
+T="$(run worktree_teardown slug=pr-8 yes=true)"
+[ "$(echo "$T" | jget freed.port_base 2>/dev/null)" = "43200" ] && ok "teardown: untouched PR checkout accepted" || bad "teardown: PR 8" "$T"
+( cd "$CACHE/repo" && git checkout -q prsrc && $G commit -q --amend -m p1-rebased \
+  && git push -q -f origin HEAD:refs/pull/8/head && git checkout -q main ) >/dev/null 2>&1
+N="$(run worktree_new repo="$CACHE/repo" pr=8 focus=false)"
+[ "$(echo "$N" | jget branch)" = "pr-8" ] && ok "new: force-pushed PR refreshes kept pr-8" || bad "new: PR 8 refresh" "$N"
+# pr-8 is checked out now: a second new for it must fail clearly, not leak a block.
+N2="$(run worktree_new repo="$CACHE/repo" pr=8 focus=false)"
+echo "$N2" | grep -q "checked out in another worktree" && ok "new: PR already checked out -> clear error" || bad "new: PR checked-out error" "$N2"
+run worktree_teardown slug=pr-8 yes=true >/dev/null
 
 echo
 echo "passed: $PASS  failed: $FAIL"
