@@ -9,7 +9,8 @@ function M.slug(branch)
   return s
 end
 
--- Postgres/MySQL-safe identifier: wt_feat_add_thing (<= 43 chars).
+-- Postgres/MySQL-safe identifier: wt_feat_add_thing (<= 43 chars). Deterministic
+-- per slug and never dropped by teardown: a reused slug meets the old database.
 function M.db_name(slug)
   return "wt_" .. slug:gsub("%-", "_")
 end
