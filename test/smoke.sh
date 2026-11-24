@@ -20,7 +20,7 @@ check() { # check DESC CMD...
   if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi
 }
 jget() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); 
-for k in sys.argv[1].split("."): d=d[k]
+for k in sys.argv[1].split("."): d=d[int(k)] if isinstance(d,list) else d[k]
 print(d)' "$1"; }
 
 cleanup() {
