@@ -2,7 +2,7 @@
 -- Used by test/smoke.sh via `rex do test/smoke_init.lua --action NAME k=v`
 -- and by `rex config check test/smoke_init.lua` (run from the repo root).
 local home = os.getenv("HOME")
-local here = debug.getinfo(1, "S").source:match("^@(/.*)/test/smoke_init%.lua$")
+local here = debug.getinfo(1, "S").source:match("^@?(/.*)/test/smoke_init%.lua$")
   or os.getenv("REX_WORKTREE_OPS_DIR") or "."
 local wt = dofile(here .. "/init.lua")
 wt.setup{
