@@ -1,0 +1,5 @@
+# scratch and test output (never commit; test data lives under ~/.cache)
+.cache/
+*.tmp
+*.log
+.DS_Store
