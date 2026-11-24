@@ -12,12 +12,15 @@ M.defaults = {
   -- Registry of allocations: one JSON file, see docs/DESIGN.md "Registry format".
   data_dir = nil, -- default: $XDG_DATA_HOME/rex-worktree-ops
   -- Port blocks: worktree N owns [port_base + N*block_size, +block_size-1].
-  port_base = 43000,
+  -- Default 20000 sits below Linux's default ephemeral range (32768-60999),
+  -- where outgoing connections can grab a "reserved" port at any moment.
+  port_base = 20000,
   port_block_size = 10,
   max_worktrees = 100,
   -- Where worktrees live. nil means a sibling dir "<repo>-worktrees/<slug>".
   worktree_root = nil,
-  -- Ref new branches start from. nil means origin/HEAD, else main/master/HEAD.
+  -- Ref new branches start from. nil means origin/HEAD, else main/master; with
+  -- none of those, worktree_new fails and asks for base_ref (never HEAD).
   base_ref = nil,
   -- Repositories offered when the current pane is not inside a git repo.
   repos = {},
@@ -30,9 +33,32 @@ M.defaults = {
   label_prefix = "wt",
   -- argv that opens a URL for worktree_preview (open=true).
   opener = { "xdg-open" },
-  -- Seconds allowed for each git call (actions have a 30s budget in total).
-  git_timeout = 20,
+  -- Seconds allowed for EACH git call. This is not a total: custom actions
+  -- have a 30s limit (UNTESTED here) and several git calls can add up past it.
+  git_timeout = 8,
 }
+
+-- The kernel's ephemeral port range as lo, hi, or nil where unreadable (not Linux).
+function M.ephemeral_range()
+  local f = io.open("/proc/sys/net/ipv4/ip_local_port_range", "r")
+  if not f then return nil end
+  local text = f:read("*a") or ""
+  f:close()
+  local lo, hi = text:match("(%d+)%s+(%d+)")
+  if not lo then return nil end
+  return tonumber(lo), tonumber(hi)
+end
+
+-- Warning text when the whole port pool [port_base, +max_worktrees*size) overlaps
+-- the ephemeral range, else nil.
+function M.ephemeral_warning(cfg)
+  local lo, hi = M.ephemeral_range()
+  if not lo then return nil end
+  local first, last = cfg.port_base, cfg.port_base + cfg.max_worktrees * cfg.port_block_size - 1
+  if first > hi or last < lo then return nil end
+  return ("port pool %d-%d overlaps the ephemeral range %d-%d: outgoing connections can take an allocated port"
+    .. " (EADDRINUSE). Lower port_base or set it above %d."):format(first, last, lo, hi, hi)
+end
 
 -- Returns a new table: defaults overlaid with opts (one level deep for tables).
 function M.resolve(opts)

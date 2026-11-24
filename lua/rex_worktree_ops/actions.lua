@@ -5,6 +5,7 @@
 -- UNTESTED against a live UI: every rex.ui prompt and the 30s action limit.
 -- The smoke tests pass args so no prompt ever opens; see README "Untested".
 local names = require("rex_worktree_ops.names")
+local config = require("rex_worktree_ops.config")
 local registry = require("rex_worktree_ops.registry")
 local git = require("rex_worktree_ops.git")
 local panes = require("rex_worktree_ops.panes")
@@ -14,6 +15,29 @@ local TERMINAL = "com.superlogical.terminal" -- block creator name (rex block ty
 local M = {}
 
 local function fail(msg) error(msg, 0) end -- docs: customize/actions (error(err, 0))
+
+-- rex.ui.pick / rex.ui.input return nil plus a reason (docs: customize/ui):
+-- cancelled, timeout, no_client, unsupported, busy, failed. Only "cancelled"
+-- (or no reason) is a user cancel; everything else is an error, so a headless
+-- `rex do` is not mistaken for a cancel. Headless path: pass arguments
+-- (and interactive=false for worktree_ports). `rex do` with no connected app
+-- waits for one, so a prompt can sit up to the prompt timeout (300s default).
+local function ui_error(why, detail)
+  return "cannot show prompt (" .. why .. (detail and (": " .. detail) or "")
+    .. "). Pass arguments instead, e.g. rex do FILE --action NAME k=v"
+end
+
+local function ui_pick(spec)
+  local v, why, detail = rex.ui.pick(spec) -- docs: customize/ui (UNTESTED live)
+  if v == nil and why and why ~= "cancelled" then fail(ui_error(why, detail)) end
+  return v
+end
+
+local function ui_input(spec)
+  local v, why, detail = rex.ui.input(spec) -- docs: customize/ui (UNTESTED live)
+  if v == nil and why and why ~= "cancelled" then fail(ui_error(why, detail)) end
+  return v
+end
 
 local function need_session(ctx)
   return ctx.session_id or fail("no session: run from a Rex pane or pass -s SESSION") -- docs: reference/lua (ctx fields)
@@ -40,7 +64,7 @@ local function choose_entry(cfg, args, title)
     }
   end
   -- docs: customize/ui rex.ui.pick (UNTESTED live)
-  local slug = rex.ui.pick{ title = title, placeholder = "Filter worktrees", items = items }
+  local slug = ui_pick{ title = title, placeholder = "Filter worktrees", items = items }
   return slug and data.entries[slug]
 end
 
@@ -60,7 +84,7 @@ local function resolve_repo(cfg, ctx, args)
   if #cfg.repos > 1 then
     local items = {}
     for _, p in ipairs(cfg.repos) do items[#items + 1] = { id = p, title = p:match("[^/]+$"), subtitle = p, icon = "folder" } end
-    local p = rex.ui.pick{ title = "Repository", items = items } -- docs: customize/ui (UNTESTED live)
+    local p = ui_pick{ title = "Repository", items = items } -- docs: customize/ui (UNTESTED live)
     return p and (git.main_repo(cfg, p) or fail("not a git repository: " .. p))
   end
   fail("pane is not in a git repo; pass repo=PATH or set repos = {...} in setup{}")
@@ -69,22 +93,22 @@ end
 -- Asks which branch or PR to use. Returns branch, mode ("new"|"existing") or nil.
 local function ask_source(cfg, repo)
   -- docs: customize/ui rex.ui.pick / rex.ui.input (UNTESTED live)
-  local kind = rex.ui.pick{ title = "New worktree", items = {
+  local kind = ui_pick{ title = "New worktree", items = {
     { id = "new", title = "New branch", icon = "plus" },
     { id = "existing", title = "Existing branch", icon = "branch" },
     { id = "pr", title = "Pull request", icon = "link" },
   } }
   if not kind then return end
   if kind == "new" then
-    local b = rex.ui.input{ title = "New branch name", placeholder = "feature/…", confirm = "Create" }
+    local b = ui_input{ title = "New branch name", placeholder = "feature/…", confirm = "Create" }
     if b and b ~= "" then return b, "new" end
   elseif kind == "existing" then
     local items = {}
     for _, b in ipairs(git.branches(cfg, repo)) do items[#items + 1] = { id = b, icon = "branch" } end
-    local b = rex.ui.pick{ title = "Branch", placeholder = "Filter branches", items = items }
+    local b = ui_pick{ title = "Branch", placeholder = "Filter branches", items = items }
     if b then return b, "existing" end
   else
-    local n = rex.ui.input{ title = "Pull request number", confirm = "Fetch" }
+    local n = ui_input{ title = "Pull request number", confirm = "Fetch" }
     if tonumber(n) then return "pr:" .. math.floor(tonumber(n)), "pr" end
   end
 end
@@ -108,7 +132,7 @@ function M.new(cfg)
       local sid = need_session(ctx)
       local repo = resolve_repo(cfg, ctx, args)
       if not repo then return end
-      local base = args.base or git.base_ref(cfg, repo)
+      local base = args.base or git.base_ref(cfg, repo) -- nil if none; never "HEAD"
 
       -- 1. What to check out.
       local branch, mode
@@ -128,6 +152,10 @@ function M.new(cfg)
         branch, mode = fetched, "existing"
       end
 
+      if mode == "new" and not base then
+        fail("no base ref: the repo has no origin/HEAD, main or master. Set base_ref in setup{} or pass base=REF.")
+      end
+
       -- 2. Reserve slug + ports + DB name. No yields between load and save, so
       --    concurrent actions cannot take the same block (see DESIGN.md).
       assert(registry.ensure_dir(cfg))
@@ -136,6 +164,13 @@ function M.new(cfg)
       local slug = registry.unique_slug(data, names.slug(branch))
       local index, port_base = registry.allocate(cfg, data, busy)
       if not index then fail(port_base) end
+      local warnings = {}
+      local ew = config.ephemeral_warning(cfg)
+      if ew then warnings[#warnings + 1] = ew end
+      if index >= 16 then
+        warnings[#warnings + 1] = ("block index %d: REDIS_DB (index mod 16) = %d is shared with worktree %d;"
+          .. " isolation there relies on REDIS_PREFIX alone"):format(index, index % 16, index - 16)
+      end
       local entry = {
         slug = slug, repo = repo, path = worktree_path(cfg, repo, slug), branch = branch,
         base = base, index = index, port_base = port_base, port_count = cfg.port_block_size,
@@ -177,7 +212,7 @@ function M.new(cfg)
       return {
         slug = slug, path = entry.path, branch = branch, port_base = port_base,
         port_range_end = port_base + entry.port_count - 1, db_name = entry.db_name,
-        window_id = w.window_id, blocks = entry.blocks,
+        window_id = w.window_id, blocks = entry.blocks, warnings = warnings,
       }
     end,
   }
@@ -220,7 +255,7 @@ function M.ports(cfg)
     args = { slug = "string?", interactive = "boolean?" },
     run = function(ctx, args)
       local data = load_registry(cfg)
-      local rows, items = {}, {}
+      local rows, items, ui_note = {}, {}, nil
       for _, e in ipairs(registry.list(data)) do
         if not args.slug or args.slug == e.slug then
           local live, outside = live_ports(e)
@@ -245,9 +280,11 @@ function M.ports(cfg)
       end
       if args.interactive ~= false and #items > 0 then
         -- Read-only display: the palette is the only UI surface (no panel API).
-        rex.ui.pick{ title = "Worktree ports", items = items } -- docs: customize/ui (UNTESTED live)
+        -- Blocks until dismissed; a failure (no_client...) is reported, not raised.
+        local _, why = rex.ui.pick{ title = "Worktree ports", items = items } -- docs: customize/ui (UNTESTED live)
+        if why and why ~= "cancelled" then ui_note = why end
       end
-      return { worktrees = rows }
+      return { worktrees = rows, ui_error = ui_note }
     end,
   }
 end
@@ -293,17 +330,21 @@ function M.preview(cfg)
       end
 
       if not url then
-        -- `forward open` stays in the foreground, so detach it with setsid -f.
+        -- `forward open` stays in the foreground, so start it detached: commands
+        -- an action starts are stopped when it returns (docs: customize/actions)
+        -- unless detach=true. The handle's wait(seconds) doubles as the poll delay.
         -- --no-open: the documented --url-only is stale on this server (spike).
-        -- docs: reference/cli `rex forward open`
-        local r, err = rex.exec({ "setsid", "-f", "rex", "forward", "open", "--no-open", "--session", sid, dev })
-        if not r then fail("could not start rex forward: " .. tostring(err)) end
-        for _ = 1, 20 do -- up to ~6s; rex.sleep is unavailable in config actions
-          rex.exec({ "sleep", "0.3" })
+        -- docs: reference/lua rex.exec.start ; reference/cli `rex forward open`
+        local h, err = rex.exec.start(
+          { "rex", "forward", "open", "--no-open", "--session", sid, dev }, { detach = true })
+        if not h then fail("could not start rex forward: " .. tostring(err)) end
+        for _ = 1, 20 do -- up to ~6s
+          local done = h:wait(0.3) -- nil, "timeout" while it still runs
           for _, f in ipairs(forwards(sid)) do
             if not seen[f.block_id] and in_block(entry, forward_port(f)) then url = "http://" .. f.listen end
           end
           if url then break end
+          if done then fail("rex forward open exited early: " .. tostring(done.stderr)) end
         end
         if not url then
           fail("no forward appeared. The dev pane needs exactly one listening port in "
@@ -316,7 +357,9 @@ function M.preview(cfg)
         local cmd = {}
         for _, a in ipairs(cfg.opener) do cmd[#cmd + 1] = a end
         cmd[#cmd + 1] = url
-        rex.exec({ "setsid", "-f", unpack(cmd) }) -- UNTESTED: never opened a browser in tests
+        -- UNTESTED: never opened a real browser in tests (opener = true there).
+        local h, err = rex.exec.start(cmd, { detach = true })
+        if not h then fail("could not run opener: " .. tostring(err)) end
       end
       return { slug = entry.slug, url = url }
     end,
@@ -329,47 +372,75 @@ function M.teardown(cfg)
   return {
     name = "worktree_teardown",
     title = "Worktree: Teardown",
-    description = "Close the panes, free the port block and DB name, and remove the worktree. Refuses if it has uncommitted or unpushed work.",
+    description = "Close the panes, free the port block and DB name, and remove the worktree. Refuses if it has uncommitted, unpushed or gitignored files (discard_ignored=true deletes those).",
     category = "Worktrees",
     keywords = "remove delete close free cleanup",
-    args = { slug = "string?", yes = "boolean?" },
+    args = { slug = "string?", yes = "boolean?", discard_ignored = "boolean?" },
     run = function(ctx, args)
       local entry = choose_entry(cfg, args, "Tear down which worktree?")
       if not entry then return end
       local exists = io.open(entry.path .. "/.git", "r")
       if exists then exists:close() end
 
-      -- Safety checks first; a worktree already deleted by hand skips them.
-      if exists then
-        local base = git.base_ref(cfg, entry.repo)
+      -- Safety checks. A worktree already deleted by hand skips them. They run
+      -- once before the prompt (fail fast) and again right before removal,
+      -- because the prompt can stay open while an agent keeps writing.
+      local ignored = {}
+      local function checks()
+        if not exists then return end
         local dirty, why = git.dirty(cfg, entry.path)
         if dirty == nil then fail("cannot read worktree status: " .. tostring(why)) end
         if dirty then fail("refusing: " .. entry.slug .. " has " .. why .. ". Commit or discard them first.") end
-        local unpushed, uwhy = git.unpushed(cfg, entry.path, base)
+        -- entry.base was stored at creation; the worktree's own HEAD is never the base.
+        local unpushed, uwhy = git.unpushed(cfg, entry.path, entry.repo, entry.base)
         if unpushed then fail("refusing: " .. entry.slug .. " has unpushed work (" .. uwhy .. "). Push or merge it first.") end
+        -- Ignored files (.env.local, SQLite files, node_modules) are not in
+        -- `git status` but `git worktree remove` deletes them.
+        local list, ierr = git.ignored(cfg, entry.path)
+        if not list then fail("cannot list ignored files: " .. tostring(ierr)) end
+        ignored = list
+        if #list > 0 and not args.discard_ignored then
+          local shown = {}
+          for i = 1, math.min(#list, 8) do shown[i] = list[i] end
+          fail("refusing: " .. entry.slug .. " has " .. #list .. " gitignored path(s) that removal would delete: "
+            .. table.concat(shown, ", ") .. (#list > 8 and ", ..." or "")
+            .. ". Copy what you need, or pass discard_ignored=true to delete them.")
+        end
       end
+      checks()
 
       if not args.yes then
-        -- docs: customize/ui rex.ui.pick (UNTESTED live)
-        local ok = rex.ui.pick{ title = "Remove " .. entry.slug .. "?", items = {
+        local ok = ui_pick{ title = "Remove " .. entry.slug .. "?", items = {
           { id = "no", title = "Cancel", icon = "clock" },
-          { id = "yes", title = "Close panes, free " .. entry.port_base .. "-"
+          { id = "yes", title = "Remove " .. entry.path .. ", close panes, free " .. entry.port_base .. "-"
               .. (entry.port_base + entry.port_count - 1) .. " and " .. entry.db_name
-              .. ", remove " .. entry.path, icon = "gear" },
+              .. (#ignored > 0 and (" (discards " .. #ignored .. " ignored path(s))") or ""), icon = "gear" },
         } }
         if ok ~= "yes" then return { cancelled = true } end
+        checks() -- state may have changed while the prompt was open
       end
 
-      local result = { slug = entry.slug, closed = false, forwards_closed = {} }
+      local result = { slug = entry.slug, closed = false, forwards_closed = {}, discarded_ignored = #ignored }
 
-      -- Panes. docs: reference/lua rex.session.close_window (observed to close every block)
-      if entry.window_id then
-        local _, err = rex.session.close_window{ session_id = entry.session_id, window_id = entry.window_id }
-        result.closed = err == nil
-        result.close_error = err -- already-closed windows/sessions land here; not fatal
+      -- 1. Worktree first. If git refuses, nothing else was touched: panes,
+      --    window_id and the allocation all stay. The ignored-file check above
+      --    is why plain `remove` (no --force) is enough: --force is never used.
+      if exists then
+        local r = git.remove_worktree(cfg, entry.repo, entry.path)
+        if not r.ok then fail("git worktree remove failed, nothing closed, allocation kept: " .. r.stderr) end
       end
 
-      -- Forwards whose target port is in the block (closing the pane does not close them).
+      -- 2. Free the allocation before closing the window: if this action runs in
+      --    a pane of that window, closing it may kill the action (UNTESTED), and
+      --    the registry must already be clean by then. No yields between load and save.
+      local data = load_registry(cfg)
+      data.entries[entry.slug] = nil
+      assert(registry.save(cfg, data))
+      result.freed = { port_base = entry.port_base, db_name = entry.db_name }
+      result.note = "branch " .. entry.branch .. " was kept (git branch -d to delete it); database "
+        .. entry.db_name .. " is NOT dropped, drop it before reusing this branch name"
+
+      -- 3. Forwards whose target port is in the block (closing the pane does not close them).
       local ids = {}
       for _, f in ipairs(forwards(entry.session_id)) do
         if in_block(entry, forward_port(f)) then ids[#ids + 1] = f.block_id end
@@ -381,18 +452,12 @@ function M.teardown(cfg)
         result.forwards_closed = ids
       end
 
-      -- Worktree. Fails (and keeps the allocation) if git still objects.
-      if exists then
-        local r = git.remove_worktree(cfg, entry.repo, entry.path)
-        if not r.ok then fail("git worktree remove failed, allocation kept: " .. r.stderr) end
+      -- 4. Panes last. docs: reference/lua rex.session.close_window (observed to close every block)
+      if entry.window_id then
+        local _, err = rex.session.close_window{ session_id = entry.session_id, window_id = entry.window_id }
+        result.closed = err == nil
+        result.close_error = err -- already-closed windows/sessions land here; not fatal
       end
-
-      -- Free the allocation: no yields between load and save.
-      local data = load_registry(cfg)
-      data.entries[entry.slug] = nil
-      assert(registry.save(cfg, data))
-      result.freed = { port_base = entry.port_base, db_name = entry.db_name }
-      result.note = "branch " .. entry.branch .. " was kept; delete it with git branch -d if you are done"
       return result
     end,
   }

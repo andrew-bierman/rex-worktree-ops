@@ -17,6 +17,11 @@ local function shell_argv()
   return { os.getenv("SHELL") or "sh" }
 end
 
+-- Env reaches ONLY these initial panes, as a wrapper on their first command.
+-- Panes the user opens later (split, new tab) and panes after a Rex restart
+-- get none of it; no session- or window-level env or hook was found in the
+-- docs or `rex api list`. A shell rc file can also override the variables,
+-- since the shell starts inside `env`. All roles share the same PORT.
 local function pane(cfg, entry, role)
   local argv = cfg.commands[role] or shell_argv()
   return rex.layout.block{ -- docs: reference/lua rex.layout.block
