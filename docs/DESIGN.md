@@ -1,0 +1,101 @@
+# Design
+
+## Goal
+
+Worktrees isolate files. Runtime state (ports, databases, Redis) stays shared,
+so parallel agents or branches collide. rex-worktree-ops allocates those
+resources per worktree and starts the worktree's panes with them already in the
+environment. Existing Rex tools only choose or create worktrees.
+
+## Decisions
+
+- **Env via `env` wrapper, not a terminal option.** Spike: the terminal flavor has no
+  `env` option (an `options.env` is silently ignored in one probe note; the schema lists none).
+  `command = {"env","K=V",...,argv...}` works and `cwd` is honoured. Commands that need the
+  variables must read them from a shell (`sh -c 'exec x --port "$PORT"'`).
+- **Registry is one JSON file**, via `rex.json`, in `~/.local/share/rex-worktree-ops/`.
+  No locking exists in Lua, so: write temp file then `os.rename`, and never yield
+  (`rex.exec`, `rex.ui`) between load and save so actions in one server cannot interleave.
+  Port blocks are reserved *before* `git worktree add` and released on failure.
+- **Allocation:** block index `i` owns `[port_base + i*size, +size-1]`; lowest free index
+  that is neither registered nor currently listening (`ss -H -ltn`, best effort).
+  `DB_NAME = wt_<slug>`, `REDIS_DB = i mod 16`, `REDIS_PREFIX = <slug>:`.
+- **Labels use dots** (`wt.<slug>.<role>`): a colon makes `rex forward open BLOCK` parse
+  the label as host:port. The registry also stores window and block ids (new_window
+  returns them in layout order), so teardown never depends on labels.
+- **Preview:** `rex forward open` runs in the foreground, so the action starts it with
+  `setsid -f` and finds the new forward through `rex forward ls --json` (matching the
+  connect port to the worktree's block). The documented `--url-only` is stale; the real flag is
+  `--no-open`. `rex.sleep` does not exist in config actions, so polling uses `rex.exec{"sleep"}`.
+  No forward ids are stored: forwards are matched by port block, which also lets teardown close them.
+- **Teardown order:** safety checks, confirm, `session.close_window`, close forwards,
+  `git worktree remove` (no `--force`), then free the allocation. If git still refuses,
+  the allocation is kept. Branches are never deleted.
+- **Unpushed check:** `rev-list --count @{u}..HEAD`; exit 128 (no upstream) counts as
+  unpushed unless `HEAD` is an ancestor of the base ref.
+- **PRs** use `git fetch origin pull/N/head:pr-N` (GitHub ref convention), avoiding a `gh` dependency.
+- **Top level stays side-effect free.** `rex config check` executes the file; setup only
+  calls `rex.action`.
+
+## Data formats
+
+`registry.json`:
+
+```json
+{ "version": 1, "entries": {
+  "feat-one": {
+    "slug": "feat-one", "repo": "/src/app", "path": "/src/app-worktrees/feat-one",
+    "branch": "feat/one", "base": "origin/main", "index": 0,
+    "port_base": 43000, "port_count": 10, "db_name": "wt_feat_one", "redis_db": 0,
+    "session_id": "session:...", "window_id": "window:...",
+    "blocks": { "agent": "block:...", "dev": "block:...", "tests": "block:..." },
+    "created_at": 1790000000, "status": "ready" } } }
+```
+
+`status` is `creating` between reservation and window creation (a crash leaves it behind;
+teardown clears it).
+
+## What the spike found
+
+Server `0.1.0-preview.22`, API revision 19.
+
+- Terminal options: `shell, command[], cwd, path_prepend[], initial_input, exit{...}`; no env.
+- No top-level ports method or server event. There is a per-terminal `ports` method and a
+  `ports_changed` block event that the docs omit. Hence the per-pane ports view.
+- `pwd` (terminal method) gives a pane's directory, possibly as a `file://` URL.
+- `session.close_window` closes every block in the window; `forward ls --json` rows have
+  `block_id, state, listen, connect`.
+- The 30s limit was not enforced under `rex do`; the docs state it for config-file actions.
+- Smoke-test corrections to the spike notes: a detached `setsid -f rex forward open` printed the URL
+  to the exec's stdout once, but that is timing dependent, so `forward ls` is the source of truth.
+
+## Prior art and libraries
+
+Adopted (built in or standard): `rex.json` (registry, not a hand parser), `rex.exec` (git, ss,
+rex CLI), `rex.ui.pick/input` (prompts), `rex.layout` (window), `git worktree` (not a
+reimplementation), `ss` from iproute2 (port probing), `setsid`/`xdg-open`.
+
+Considered, from a web search (summaries only; I did not install or read the code):
+
+- **Conductor** exposes a block of 10 ports per workspace; this plugin copies that block
+  convention. **Portless** gives worktrees named `.localhost` URLs (ports only).
+- **worktrunk** (worktree CLI with hooks), **wt (tokenbooks)**, **Binky** (alpha), **devports**,
+  **Portool**, **treehouse**: standalone CLIs that create worktrees and/or allocate ports and databases.
+  Rejected as the base because each owns worktree creation and its own state, none drives
+  `rex.layout`, and several are young; running one under `rex.exec` would add a second source of
+  truth next to Rex. Revisit worktrunk hooks if hook-based DB setup is wanted.
+- **flock(1)** could lock the registry, but Lua file I/O cannot hold it across read-modify-write,
+  so atomic rename plus no-yield sections is used instead.
+- **Atuin** (shell history store) was evaluated for rex-ledger in the brief; it has no role in
+  worktree isolation, so it is not used here.
+- Community Rex plugins (rex-projects, rex-fzf-url, rexboard, rex-session-manager) were not
+  available on this machine, so none was read and no code was copied. Conventions come from the
+  Rex docs only.
+
+## Roadmap
+
+- `worktree_open`: re-create the window for a registered worktree after a restart.
+- DB hook: optional `setup`/`teardown` argv per repo to create/drop `DB_NAME`.
+- Ports view following `ports_changed` in a `rex do` watcher (the event is observed but not wired).
+- Registry reconcile: drop entries whose directory and session are gone.
+- Verify the prompt flows and a real `init.lua` install on a connected app.
