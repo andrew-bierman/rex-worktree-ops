@@ -107,7 +107,10 @@ read-only palette list) for headless runs.
 - Time: `git_timeout` is per call. `worktree_new` chains git calls, `rex.exec` calls and
   `new_window`, so nothing bounds the total. The 30s limit for config actions is UNTESTED here
   (`rex do` does not enforce it); if it kicks in mid-way, a registry entry stays `status="creating"`
-  with a possibly half-made worktree. `worktree_teardown` clears such entries.
+  with a possibly half-made worktree. `worktree_teardown` clears such entries; errors raised in
+  the action itself release the reservation, and `worktree_new` reaps `creating` entries older
+  than `stale_creating_seconds` (default 600) whose worktree directory never appeared.
+  `worktree_ports` shows the `status` of each entry.
 - Teardown run from a pane inside the window being closed is UNTESTED; the allocation is freed
   before the window closes so the registry stays clean if the action dies with its pane.
 - The ports view is a palette list. Rex has no panel or status API, and no
@@ -117,6 +120,10 @@ read-only palette list) for headless runs.
 - Restarting Rex or closing a window by hand leaves a registry entry; `worktree_teardown`
   handles that (it skips git checks if the directory is gone). There is no re-open action yet.
 - `pr-N` branches are read-only fetches of the PR head, not tracking the contributor's fork.
+  Re-running `worktree_new` for a PR force-updates a kept `pr-N` (old tip stays in its reflog);
+  it refuses with a clear error if `pr-N` is checked out in another worktree. The fetched head
+  is stored as `pr_head_sha`; teardown treats HEAD == `pr_head_sha` as no unpushed work, so a
+  clean review-only PR checkout can be removed, while any new local commit still blocks teardown.
 - Empty Lua tables encode as `{}` in JSON, so empty lists in action results appear as `{}`.
 
 ## Untested

@@ -70,11 +70,30 @@ function M.add_worktree(cfg, repo, path, branch, mode, base)
   return git(cfg, repo, argv)
 end
 
--- Fetches GitHub's read-only pull/N/head ref into local branch pr-N.
+-- Branch names checked out in any worktree of the repo.
+local function checked_out(cfg, repo)
+  local set = {}
+  local r = git(cfg, repo, { "worktree", "list", "--porcelain" })
+  if not r.ok then return set end
+  for b in r.stdout:gmatch("branch refs/heads/([^\n]+)") do set[b] = true end
+  return set
+end
+
+-- Fetches GitHub's read-only pull/N/head ref into local branch pr-N. A kept
+-- pr-N is refreshed (forced: the PR may have been rebased or force-pushed; the
+-- old tip stays in the branch reflog) unless pr-N is checked out in another
+-- worktree, which git refuses to update. Returns branch, result, head_sha.
 function M.fetch_pr(cfg, repo, n)
   local branch = "pr-" .. n
-  local r = git(cfg, repo, { "fetch", "origin", ("pull/%d/head:%s"):format(n, branch) })
-  return branch, r
+  if checked_out(cfg, repo)[branch] then
+    return branch, { ok = false, code = -1, stdout = "", stderr = branch
+      .. " is checked out in another worktree. Tear that worktree down (worktree_teardown),"
+      .. " or `git -C " .. repo .. " worktree list` to find it, then retry." }
+  end
+  local r = git(cfg, repo, { "fetch", "origin", ("+pull/%d/head:%s"):format(n, branch) })
+  if not r.ok then return branch, r end
+  local head = git(cfg, repo, { "rev-parse", "--verify", "refs/heads/" .. branch })
+  return branch, r, head.ok and head.stdout or nil
 end
 
 -- Dirty check: tracked changes and untracked files both count.
@@ -100,13 +119,20 @@ end
 -- Unpushed commits. Returns bool, reason. With no upstream (rev-list exits 128)
 -- the work counts as unpushed unless the worktree's HEAD commit is contained in
 -- `base`, tested in the MAIN repo (never against the worktree's own HEAD).
--- A missing base (nil or "HEAD") means unpushed.
-function M.unpushed(cfg, path, repo, base)
+-- A missing base (nil or "HEAD") means unpushed. pr_head_sha (PR worktrees):
+-- HEAD equal to it counts as no unique work.
+function M.unpushed(cfg, path, repo, base, pr_head_sha)
   local r = git(cfg, path, { "rev-list", "--count", "@{u}..HEAD" })
   if r.ok then
     local n = tonumber(r.stdout) or 0
     if n > 0 then return true, n .. " commit(s) ahead of upstream" end
     return false
+  end
+  -- A PR checkout has no upstream and is not in base until the PR merges:
+  -- HEAD still at the fetched PR head means no unique local work.
+  if pr_head_sha and pr_head_sha ~= "" then
+    local h = git(cfg, path, { "rev-parse", "--verify", "HEAD" })
+    if h.ok and h.stdout == pr_head_sha then return false end
   end
   if not base or base == "" or base == "HEAD" then
     return true, "no upstream and no base ref is recorded (set base_ref)"

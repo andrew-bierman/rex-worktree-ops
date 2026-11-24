@@ -80,6 +80,22 @@ function M.allocate(cfg, data, busy)
   return nil, "no free port block (max_worktrees=" .. cfg.max_worktrees .. ")"
 end
 
+-- Drops "creating" entries older than max_age seconds whose worktree never
+-- appeared (no <path>/.git): an action killed mid-way leaves them behind.
+-- Entries whose worktree exists are kept (teardown handles them). Pure file
+-- reads, no yield. Returns the reaped slugs; the caller saves.
+function M.reap_stale(data, now, max_age)
+  local reaped = {}
+  for slug, e in pairs(data.entries) do
+    if e.status == "creating" and now - (e.created_at or 0) > max_age then
+      local f = io.open((e.path or "") .. "/.git", "r")
+      if f then f:close() else reaped[#reaped + 1] = slug end
+    end
+  end
+  for _, slug in ipairs(reaped) do data.entries[slug] = nil end
+  return reaped
+end
+
 -- A slug unused by the registry: feat-x, feat-x-2, feat-x-3...
 function M.unique_slug(data, slug)
   if not data.entries[slug] then return slug end

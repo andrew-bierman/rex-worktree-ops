@@ -145,9 +145,11 @@ function M.new(cfg)
         branch, mode = ask_source(cfg, repo)
         if not branch then return end
       end
+      local pr_head_sha
       if mode == "pr" then
         local n = tonumber(branch:match("^pr:(%d+)$"))
-        local fetched, r = git.fetch_pr(cfg, repo, n)
+        local fetched, r, sha = git.fetch_pr(cfg, repo, n)
+        pr_head_sha = sha
         if not r.ok then fail("git fetch of PR " .. n .. " failed: " .. r.stderr) end
         branch, mode = fetched, "existing"
       end
@@ -161,6 +163,7 @@ function M.new(cfg)
       assert(registry.ensure_dir(cfg))
       local busy = registry.listening_ports()
       local data = load_registry(cfg)
+      registry.reap_stale(data, os.time(), cfg.stale_creating_seconds or 600)
       local slug = registry.unique_slug(data, names.slug(branch))
       local index, port_base = registry.allocate(cfg, data, busy)
       if not index then fail(port_base) end
@@ -175,7 +178,7 @@ function M.new(cfg)
         slug = slug, repo = repo, path = worktree_path(cfg, repo, slug), branch = branch,
         base = base, index = index, port_base = port_base, port_count = cfg.port_block_size,
         db_name = names.db_name(slug), redis_db = index % 16, session_id = sid,
-        blocks = {}, created_at = os.time(), status = "creating",
+        blocks = {}, created_at = os.time(), status = "creating", pr_head_sha = pr_head_sha,
       }
       data.entries[slug] = entry
       assert(registry.save(cfg, data))
@@ -186,28 +189,36 @@ function M.new(cfg)
         registry.save(cfg, d)
       end
 
-      -- 3. The worktree itself.
-      local r = git.add_worktree(cfg, repo, entry.path, branch, mode, base)
-      if not r.ok then
-        release()
-        fail("git worktree add failed: " .. r.stderr)
-      end
+      -- 3-4. Worktree and window. Any error (not only a failed git call) must
+      --      release the reservation, or it leaks a port block and slug.
+      local w, err
+      local ok, perr = pcall(function()
+        local r = git.add_worktree(cfg, repo, entry.path, branch, mode, base)
+        if not r.ok then
+          release()
+          fail("git worktree add failed: " .. r.stderr)
+        end
 
-      -- 4. The window. docs: reference/lua rex.session.new_window
-      local w, err = rex.session.new_window{
-        session_id = sid, window_label = cfg.label_prefix .. "." .. slug,
-        layout = panes.layout(cfg, entry), focus = args.focus,
-      }
-      if not w then
-        release()
-        git.remove_worktree(cfg, repo, entry.path)
-        fail("could not open the window: " .. tostring(err))
+        -- 4. The window. docs: reference/lua rex.session.new_window
+        w, err = rex.session.new_window{
+          session_id = sid, window_label = cfg.label_prefix .. "." .. slug,
+          layout = panes.layout(cfg, entry), focus = args.focus,
+        }
+        if not w then
+          release()
+          git.remove_worktree(cfg, repo, entry.path)
+          fail("could not open the window: " .. tostring(err))
+        end
+        for i, role in ipairs(panes.ROLES) do entry.blocks[role] = w.block_ids[i] end
+        entry.window_id, entry.status = w.window_id, "ready"
+        local d = load_registry(cfg)
+        d.entries[slug] = entry
+        assert(registry.save(cfg, d))
+      end)
+      if not ok then
+        pcall(release)
+        error(perr, 0)
       end
-      for i, role in ipairs(panes.ROLES) do entry.blocks[role] = w.block_ids[i] end
-      entry.window_id, entry.status = w.window_id, "ready"
-      local d = load_registry(cfg)
-      d.entries[slug] = entry
-      assert(registry.save(cfg, d))
 
       return {
         slug = slug, path = entry.path, branch = branch, port_base = port_base,
@@ -267,12 +278,13 @@ function M.ports(cfg)
           local row = {
             slug = e.slug, branch = e.branch, port_base = e.port_base,
             port_range_end = e.port_base + e.port_count - 1, db_name = e.db_name,
-            live = live, outside_block = outside,
+            live = live, outside_block = outside, status = e.status,
           }
           rows[#rows + 1] = row
           items[#items + 1] = {
             id = e.slug, title = e.slug, icon = "server",
-            subtitle = #parts > 0 and table.concat(parts, "  ") or "nothing listening",
+            subtitle = e.status == "creating" and "creating (incomplete or stale; worktree_teardown clears it)"
+              or (#parts > 0 and table.concat(parts, "  ") or "nothing listening"),
             detail = e.port_base .. "-" .. row.port_range_end
               .. (#outside > 0 and " (outside block: " .. table.concat(outside, ",") .. ")" or ""),
           }
@@ -392,7 +404,7 @@ function M.teardown(cfg)
         if dirty == nil then fail("cannot read worktree status: " .. tostring(why)) end
         if dirty then fail("refusing: " .. entry.slug .. " has " .. why .. ". Commit or discard them first.") end
         -- entry.base was stored at creation; the worktree's own HEAD is never the base.
-        local unpushed, uwhy = git.unpushed(cfg, entry.path, entry.repo, entry.base)
+        local unpushed, uwhy = git.unpushed(cfg, entry.path, entry.repo, entry.base, entry.pr_head_sha)
         if unpushed then fail("refusing: " .. entry.slug .. " has unpushed work (" .. uwhy .. "). Push or merge it first.") end
         -- Ignored files (.env.local, SQLite files, node_modules) are not in
         -- `git status` but `git worktree remove` deletes them.
