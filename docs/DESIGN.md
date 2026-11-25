@@ -9,7 +9,7 @@ environment. Existing Rex tools only choose or create worktrees.
 
 ## Decisions
 
-- **Env via `env` wrapper, not a terminal option.** Spike: the terminal flavor has no
+- **Env via `env` wrapper, not a terminal option.** Observed: the terminal flavor has no
   `env` option (an `options.env` is silently ignored in one probe note; the schema lists none).
   `command = {"env","K=V",...,argv...}` works and `cwd` is honoured. Commands that need the
   variables must read them from a shell (`sh -c 'exec x --port "$PORT"'`).
@@ -61,7 +61,7 @@ environment. Existing Rex tools only choose or create worktrees.
 `status` is `creating` between reservation and window creation (a crash leaves it behind;
 teardown clears it).
 
-## What the spike found
+## What was found in the Rex API
 
 Server `0.1.0-preview.22`, API revision 19.
 
@@ -72,7 +72,7 @@ Server `0.1.0-preview.22`, API revision 19.
 - `session.close_window` closes every block in the window; `forward ls --json` rows have
   `block_id, state, listen, connect`.
 - The 30s limit was not enforced under `rex do`; the docs state it for config-file actions.
-- Smoke-test corrections to the spike notes: a detached `rex forward open` printed the URL
+- Smoke-test corrections to earlier notes: a detached `rex forward open` printed the URL
   to the exec's stdout once, but that is timing dependent, so `forward ls` is the source of truth.
 
 ## Prior art and libraries
@@ -81,7 +81,7 @@ Adopted (built in or standard): `rex.json` (registry, not a hand parser), `rex.e
 rex CLI), `rex.ui.pick/input` (prompts), `rex.layout` (window), `git worktree` (not a
 reimplementation), `ss` from iproute2 (port probing), `xdg-open`.
 
-Considered, from a web search (summaries only; I did not install or read the code):
+Considered, from a web search (summaries only; the code was not installed or read):
 
 - **Conductor** exposes a block of 10 ports per workspace; this plugin copies that block
   convention. **Portless** gives worktrees named `.localhost` URLs (ports only).
@@ -98,10 +98,14 @@ Considered, from a web search (summaries only; I did not install or read the cod
   available on this machine, so none was read and no code was copied. Conventions come from the
   Rex docs only.
 
-## Roadmap
+## Not built yet
 
 - `worktree_open`: re-create the window for a registered worktree after a restart.
 - DB hook: optional `setup`/`teardown` argv per repo to create/drop `DB_NAME`.
 - Ports view following `ports_changed` in a `rex do` watcher (the event is observed but not wired).
 - Registry reconcile: drop entries whose directory and session are gone.
 - Verify the prompt flows and a real `init.lua` install on a connected app.
+
+## History
+
+[docs/history/](history/) holds a note on the bug classes found in review.
