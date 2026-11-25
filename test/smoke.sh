@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke tests against the LIVE Rex server, in a throwaway session labelled
-# "spike-rex-worktree-ops" (destroyed on exit). Everything lives under
+# "rex-worktree-ops-smoke" (destroyed on exit). Everything lives under
 # ~/.cache/rex-worktree-ops-test (never /tmp). No prompt (rex.ui) is exercised:
 # every action is given its arguments. No browser is opened.
 set -uo pipefail
@@ -10,7 +10,7 @@ CACHE="$HOME/.cache/rex-worktree-ops-test"
 export TMPDIR="$CACHE/tmp"
 export REX_WORKTREE_OPS_DIR="$ROOT"
 INIT="$ROOT/test/smoke_init.lua"
-LABEL="${SMOKE_LABEL:-spike-rex-worktree-ops}"
+LABEL="${SMOKE_LABEL:-rex-worktree-ops-smoke}"
 PASS=0; FAIL=0
 
 ok()   { PASS=$((PASS+1)); echo "ok   - $1"; }

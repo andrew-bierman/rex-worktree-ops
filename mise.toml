@@ -1,11 +1,15 @@
 [env]
-# Never use /tmp (RAM). Tools that default to the OS tmpdir land here instead.
+# Test data lives under ~/.cache, never /tmp (RAM).
 TMPDIR = "{{env.HOME}}/.cache/rex-worktree-ops-test/tmp"
 
 [tasks.check]
-description = "rex config check on the test config (executes top level; must be side-effect free)"
+description = "rex config check on the test config (side-effect free)"
 run = "rex config check test/smoke_init.lua"
 
 [tasks.smoke]
-description = "Smoke tests against the live Rex server in a throwaway session (spike-rex-worktree-ops)"
+description = "Smoke tests against the live Rex server in a throwaway session (rex-worktree-ops-smoke)"
 run = "mkdir -p $TMPDIR && bash test/smoke.sh"
+
+[tasks.test]
+description = "check, then the smoke tests"
+depends = ["check", "smoke"]

@@ -1,5 +1,8 @@
-# scratch and test output (never commit; test data lives under ~/.cache)
+# local state and scratch (test data lives under ~/.cache)
 .cache/
 *.tmp
 *.log
+registry.json
 .DS_Store
+.env
+.env.*
