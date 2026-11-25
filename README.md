@@ -91,7 +91,9 @@ The repo comes from `repo=`, else the pane's working directory, else `repos` in 
 
 Teardown refuses when the worktree is dirty (untracked files count), has unpushed commits, or holds gitignored files such as `.env.local` or SQLite files that `git worktree remove` would silently delete. A branch with no upstream counts as unpushed unless its commit is contained in the base recorded at creation. After confirming, it re-runs the checks, runs `git worktree remove` (never `--force`), frees the allocation, closes forwards, and closes the window last. If git refuses, panes and allocation are untouched. The branch and the database are kept.
 
-Headless runs: a prompt needs a connected Rex app. Without one it fails with `no_client`. Pass all arguments, and `interactive=false` to `worktree_ports`, which otherwise blocks on a palette list.
+Headless runs need all arguments supplied explicitly. Without a connected app, Rex `0.1.0-preview.22` reports `cannot show prompt (unsupported)` for the teardown prompt and leaves the worktree in place. Pass `yes=true` only when you intend to remove the worktree, and use `interactive=false` with `worktree_ports` to return the list without opening the palette.
+
+An isolated Linux trial on that Rex version verified config loading, the quick-start layout, port discovery, and teardown. Confirmation in a connected app still needs testing.
 
 ## Configuration
 
