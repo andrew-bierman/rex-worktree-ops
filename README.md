@@ -156,3 +156,7 @@ mise run smoke   # live server, throwaway session "spike-rex-worktree-ops", dest
 
 Scratch data lives under `~/.cache/rex-worktree-ops-test`, never `/tmp`.
 No license file yet: the author has not chosen one.
+
+## License
+
+GPL-3.0-only (SPDX: `GPL-3.0-only`). See [LICENSE](LICENSE).
