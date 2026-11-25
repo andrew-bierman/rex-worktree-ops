@@ -63,7 +63,7 @@ teardown clears it).
 
 ## What was found in the Rex API
 
-Server `0.1.0-preview.22`, API revision 19.
+Server `0.1.0-preview.22`, API revision 19. These are observations from probing that one pre-release version; nothing here is confirmed against other versions.
 
 - Terminal options: `shell, command[], cwd, path_prepend[], initial_input, exit{...}`; no env.
 - No top-level ports method or server event. There is a per-terminal `ports` method and a
@@ -81,24 +81,16 @@ Adopted (built in or standard): `rex.json` (registry, not a hand parser), `rex.e
 rex CLI), `rex.ui.pick/input` (prompts), `rex.layout` (window), `git worktree` (not a
 reimplementation), `ss` from iproute2 (port probing), `xdg-open`.
 
-Considered, from a web search (summaries only; the code was not installed or read):
+Considered and not used:
 
-- **Conductor** exposes a block of 10 ports per workspace; this plugin copies that block
-  convention. **Portless** gives worktrees named `.localhost` URLs (ports only).
-- **worktrunk** (worktree CLI with hooks), **wt (tokenbooks)**, **Binky** (alpha), **devports**,
-  **Portool**, **treehouse**: standalone CLIs that create worktrees and/or allocate ports and databases.
-  Rejected as the base because each owns worktree creation and its own state, none drives
-  `rex.layout`, and several are young; running one under `rex.exec` would add a second source of
-  truth next to Rex. Revisit worktrunk hooks if hook-based DB setup is wanted.
-- **flock(1)** could lock the registry, but Lua file I/O cannot hold it across read-modify-write,
-  so atomic rename plus no-yield sections is used instead.
-- **Atuin** (shell history store) was evaluated for rex-ledger in the brief; it has no role in
-  worktree isolation, so it is not used here.
-- Community Rex plugins (rex-projects, rex-fzf-url, rexboard, rex-session-manager) were not
-  available on this machine, so none was read and no code was copied. Conventions come from the
-  Rex docs only.
+- **Conductor** exposes a block of 10 ports per workspace; this plugin uses the same block convention. **Portless** gives worktrees named `.localhost` URLs (ports only).
+- **worktrunk** (worktree CLI with hooks), **wt (tokenbooks)**, **Binky**, **devports**, **Portool**, **treehouse**: standalone CLIs that create worktrees and/or allocate ports and databases. None was installed or run; they are known from their public descriptions only. Not used as the base because each owns worktree creation and its own state, and none drives `rex.layout`. Running one under `rex.exec` would add a second source of truth next to Rex. Worktrunk hooks are worth revisiting for hook-based DB setup.
+- **flock(1)** could lock the registry, but Lua file I/O cannot hold it across read-modify-write, so atomic rename plus no-yield sections is used instead.
+- Community Rex plugins were not read. Conventions come from the Rex docs only.
 
-## Not built yet
+## Not implemented
+
+These are not features. None of them exist.
 
 - `worktree_open`: re-create the window for a registered worktree after a restart.
 - DB hook: optional `setup`/`teardown` argv per repo to create/drop `DB_NAME`.

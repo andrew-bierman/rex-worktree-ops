@@ -44,17 +44,21 @@ Another way to load it: `dofile("/abs/path/rex-worktree-ops/init.lua")` returns 
 
 ## Quick start
 
-From a pane inside a git repo, open the command palette and run `worktree_new`. Or run it from a shell in a Rex pane, with arguments so nothing prompts (outside a pane, add `-s SESSION`):
+After the Install step, from a pane inside a git repo, open the command palette and run `worktree_new`.
+
+To drive it from a shell instead, create a throwaway session, then pass its name with `-s` and arguments so nothing prompts. `rex new` takes the working directory with `-c`. Without `-s`, `rex do` picks a session from its environment or default, so pass `-s` to be sure. `--action` runs the action from the `init.lua` you name, so that file must load the plugin (the Install snippet does):
 
 ```sh
-rex do ~/.config/rex/init.lua --action worktree_new repo="$PWD" branch=feat/one focus=false
-rex do ~/.config/rex/init.lua --action worktree_ports slug=feat-one interactive=false
-rex do ~/.config/rex/init.lua --action worktree_teardown slug=feat-one yes=true
+rex new demo -c "$PWD"
+rex do ~/.config/rex/init.lua -s demo --action worktree_new repo="$PWD" branch=feat/one focus=false
+rex do ~/.config/rex/init.lua -s demo --action worktree_ports slug=feat-one interactive=false
+rex do ~/.config/rex/init.lua -s demo --action worktree_teardown slug=feat-one yes=true
+rex kill demo
 ```
 
-The first command creates the worktree and a window with three panes. The second shows the allocation and what is listening. The third removes everything if the worktree is clean.
+The `worktree_new` call creates the worktree and a window with three panes. `worktree_ports` shows the allocation and what is listening. `worktree_teardown` removes everything if the worktree is clean.
 
-Real output of `worktree_new`, from the smoke test (ids shortened, path sanitised, `port_base` set to 43200 by the test config):
+The commands above, with a scratch `init.lua` that loads a clone of this repo instead of `~/.config/rex/init.lua`, returned the fields below (the literal `~/.config` form was not run; see Limitations). Real output of `worktree_new`, from the smoke test (ids shortened, path sanitised, `port_base` set to 43200 by the test config):
 
 ```json
 {
