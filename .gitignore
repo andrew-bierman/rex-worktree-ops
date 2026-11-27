@@ -6,3 +6,10 @@ registry.json
 .DS_Store
 .env
 .env.*
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
