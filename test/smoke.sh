@@ -306,7 +306,9 @@ $listing"
   local capture attempt capture_matches=false
   for attempt in {1..10}; do
     if capture="$(rex capture -s "$SID" -b "$tests_block" --timeout 1s --trim --unwrap 2>&1)" &&
-       grep -Fxq -- "$path" <<<"$capture" && grep -Fxq -- "$branch" <<<"$capture" && grep -Fxq -- "$port" <<<"$capture"; then
+       grep -Fxq -- "WORKTREE_PATH=$path" <<<"$capture" &&
+       grep -Fxq -- "WORKTREE_BRANCH=$branch" <<<"$capture" &&
+       grep -Fxq -- "PORT_BASE=$port" <<<"$capture"; then
       capture_matches=true
       break
     fi
@@ -315,7 +317,10 @@ $listing"
   if "$capture_matches"; then
     ok "configured: tests pane reports worktree path, branch, and port"
   else
-    bad "configured: tests pane environment mismatch" "expected lines: $path, $branch, $port
+    bad "configured: tests pane environment mismatch" "expected lines
+WORKTREE_PATH=$path
+WORKTREE_BRANCH=$branch
+PORT_BASE=$port
 $capture"
   fi
 

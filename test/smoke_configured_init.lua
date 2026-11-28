@@ -9,6 +9,10 @@ wt.setup{
   data_dir = cache .. "/configured/data",
   worktree_root = cache .. "/configured/worktrees",
   commands = {
-    tests = { "printenv", "WORKTREE_PATH", "WORKTREE_BRANCH", "PORT_BASE" },
+    tests = {
+      "sh", "-c",
+      [[printf 'WORKTREE_PATH=%s\nWORKTREE_BRANCH=%s\nPORT_BASE=%s\n' \
+        "$WORKTREE_PATH" "$WORKTREE_BRANCH" "$PORT_BASE"]],
+    },
   },
 }
