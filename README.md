@@ -145,7 +145,7 @@ Not verified by any test (the smoke tests always pass arguments and run against 
 - Every `rex.ui.pick` and `rex.ui.input` prompt, including the teardown confirmation. These need a connected app.
 - Running from a real `~/.config/rex/init.lua`. Tests use `rex do` and `rex config check`.
 - Opening a browser (`open=true`). Tests use `open=false`.
-- The `repos` config, the multi-repo picker, and the `base_ref` config key. Only `base=` and the missing-base failure are run.
+- The repository picker used with multiple configured repositories.
 - Checking out an existing remote-only branch (git DWIM). Tests create new branches and a fake PR ref.
 - Teardown when the window was already closed by hand, teardown run from a pane inside the window being closed, the preview `orphaned` filter, and the multiple-ports failure message.
 - More than 16 concurrent worktrees (the Redis sharing warning).
@@ -153,14 +153,14 @@ Not verified by any test (the smoke tests always pass arguments and run against 
 
 ## Testing
 
-Needs a running Rex server. The smoke test creates a throwaway session named `rex-worktree-ops-smoke` and destroys it on exit.
+Needs a running Rex server. The smoke test creates a throwaway session with the prefix `rex-worktree-ops-smoke` and destroys it on exit. Run one smoke suite at a time per Rex host because some cases bind fixed ports.
 
 ```sh
 mise run check   # rex config check on test/smoke_init.lua
 mise run test    # check, then the smoke tests
 ```
 
-Test data lives under `~/.cache/rex-worktree-ops-test`, never `/tmp`.
+The live smoke covers creation from a single configured `repos` entry and `base_ref`, the resulting pane environment, and teardown that preserves an independent Git worktree. Each run keeps its fixtures in a dedicated directory under `~/.cache/rex-worktree-ops-test` and removes it on exit.
 
 ## Related projects
 
