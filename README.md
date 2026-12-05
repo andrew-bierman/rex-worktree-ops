@@ -142,7 +142,7 @@ What is not enforced, and what has not been tested.
 
 Not verified by any test (the smoke tests always pass arguments and run against a live server in a throwaway session):
 
-- Every `rex.ui.pick` and `rex.ui.input` prompt, including the teardown confirmation. These need a connected app.
+- App rendering and real user interaction for `rex.ui.pick` and `rex.ui.input`. The isolated test substitutes a teardown confirmation picker.
 - Running from a real `~/.config/rex/init.lua`. Tests use `rex do` and `rex config check`.
 - Opening a browser (`open=true`). Tests use `open=false`.
 - The repository picker used with multiple configured repositories.
@@ -153,14 +153,20 @@ Not verified by any test (the smoke tests always pass arguments and run against 
 
 ## Testing
 
-Needs a running Rex server. The smoke test creates a throwaway session with the prefix `rex-worktree-ops-smoke` and destroys it on exit. Run one smoke suite at a time per Rex host because some cases bind fixed ports.
+Run the isolated release check with Rex, Git, jq and Python 3.9+ on PATH.
+
+```sh
+bash test/isolated.sh
+```
+
+It starts a disposable Rex server with a private Unix socket, temporary home and no restored state. A generated repository and inert panes exercise configured worktree creation, mocked picker cancellation, dirty refusal before and after confirmation, and clean teardown. Teardown must preserve the original branch, an independently created worktree and a second fixture session. The test uses an empty port-inventory stub and does not create forwards. Verified with Rex 0.1.0-preview.25 (API 24).
+
+The broader Linux smoke suite uses a running Rex server and binds fixed ports. Run one suite at a time per Rex host. It also covers pane environment, port discovery and a local PR-ref fixture.
 
 ```sh
 mise run check   # rex config check on test/smoke_init.lua
-mise run test    # check, then the smoke tests
+mise run test    # check, then the broader Linux smoke tests
 ```
-
-The live smoke covers creation from a single configured `repos` entry and `base_ref`, the resulting pane environment, and teardown that preserves an independent Git worktree. Each run keeps its fixtures in a dedicated directory under `~/.cache/rex-worktree-ops-test` and removes it on exit.
 
 ## Related projects
 
