@@ -18,9 +18,13 @@ plugin="$HOME/.config/rex/plugins/rex-worktree-ops"
 if [ ! -e "$plugin" ]; then
   git clone https://github.com/andrew-bierman/rex-worktree-ops.git "$plugin" || exit 1
 fi
-test -z "$(git -C "$plugin" status --porcelain)" || exit 1
+plugin=$(cd -P -- "$plugin" && pwd -P) || exit 1
+top_level=$(git -C "$plugin" rev-parse --show-toplevel) || exit 1
+test "$top_level" = "$plugin" || exit 1
+status=$(git -C "$plugin" status --porcelain) || exit 1
+test -z "$status" || exit 1
 git -C "$plugin" fetch origin main || exit 1
-git -C "$plugin" merge-base --is-ancestor "$approved_commit" origin/main || exit 1
+git -C "$plugin" merge-base --is-ancestor "$approved_commit" FETCH_HEAD || exit 1
 previous_commit=$(git -C "$plugin" rev-parse HEAD) || exit 1
 printf 'Previous plugin checkout %s\n' "$previous_commit"
 git -C "$plugin" checkout --detach "$approved_commit" || exit 1
@@ -42,7 +46,11 @@ If the candidate fails config validation, restore the previous checkout before r
 ```bash
 plugin="$HOME/.config/rex/plugins/rex-worktree-ops"
 : "${known_good_commit:?Set known_good_commit to the previously verified plugin SHA}"
-test -z "$(git -C "$plugin" status --porcelain)" || exit 1
+plugin=$(cd -P -- "$plugin" && pwd -P) || exit 1
+top_level=$(git -C "$plugin" rev-parse --show-toplevel) || exit 1
+test "$top_level" = "$plugin" || exit 1
+status=$(git -C "$plugin" status --porcelain) || exit 1
+test -z "$status" || exit 1
 git -C "$plugin" checkout --detach "$known_good_commit" || exit 1
 rex config check "$HOME/.config/rex/init.lua"
 ```

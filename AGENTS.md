@@ -9,12 +9,15 @@ Use Bash, Git, jq, Python 3.9+, and a verified Rex binary. Rex 1.0.1 (API 31), 0
 Inspect `test/isolated-rex.py` at every tested revision. While it sets `dir="/tmp"`, make a private copy that substitutes the SSD root. Run this from the checkout with the absolute directory containing the verified binary in `REX_BIN_DIR`. Choose a short SSD path if `$HOME/.cache` is too long for the Unix socket.
 
 ```bash
-set -euo pipefail
-: "${REX_BIN_DIR:?Set REX_BIN_DIR to the verified Rex binary directory}"
-scratch=$(mktemp -d "$HOME/.cache/rxw.XXXXXX")
-trap 'rm -rf -- "$scratch"' EXIT
-test "${#scratch}" -le 80
-RXW_FIXTURE_TMP="$scratch" python3 - <<'PY'
+(
+  set -euo pipefail
+  : "${REX_BIN_DIR:?Set REX_BIN_DIR to the verified Rex binary directory}"
+  test -f "$REX_BIN_DIR/rex"
+  test -x "$REX_BIN_DIR/rex"
+  scratch=$(mktemp -d "$HOME/.cache/rxw.XXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  test "${#scratch}" -le 80
+  RXW_FIXTURE_TMP="$scratch" python3 - <<'PY'
 import os
 from pathlib import Path
 
@@ -25,8 +28,9 @@ scratch = Path(os.environ["RXW_FIXTURE_TMP"])
     source.replace('dir="/tmp"', 'dir=os.environ["RXW_FIXTURE_TMP"]')
 )
 PY
-PATH="$REX_BIN_DIR:$PATH" RXW_FIXTURE_TMP="$scratch" TMPDIR="$scratch" \
-  python3 -I "$scratch/isolated-rex.py" bash "$PWD/test/isolated.sh" --fixture
+  PATH="$REX_BIN_DIR:$PATH" RXW_FIXTURE_TMP="$scratch" TMPDIR="$scratch" \
+    python3 -I "$scratch/isolated-rex.py" bash "$PWD/test/isolated.sh" --fixture
+)
 ```
 
 Once the committed launcher honors `TMPDIR`, use the same short SSD scratch root and verified binary with `bash test/isolated.sh`. The launcher checks the Unix endpoint, server PID, empty session list and disabled Tailscale before exercising the plugin. The fixture stubs port inventory and binds no TCP ports. Expect the stopped-socket verification at exit.
