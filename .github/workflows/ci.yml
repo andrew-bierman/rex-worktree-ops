@@ -19,6 +19,8 @@ jobs:
         run: |
           bash -n test/smoke.sh
           bash -n test/isolated.sh
+          bash -n test/install.sh
+          bash -n install.sh
       - name: LuaJIT syntax check
         run: |
           for f in init.lua lua/rex_worktree_ops/*.lua test/*.lua; do
