@@ -10,6 +10,10 @@ run = "rex config check test/smoke_init.lua"
 description = "Smoke tests against the live Rex server in a throwaway session (rex-worktree-ops-smoke)"
 run = "mkdir -p $TMPDIR && bash test/smoke.sh"
 
+[tasks.install-test]
+description = "Test install.sh against a throwaway config dir (no Rex server needed)"
+run = "bash test/install.sh"
+
 [tasks.test]
-description = "check, then the smoke tests"
-depends = ["check", "smoke"]
+description = "check, install-test, then the smoke tests"
+depends = ["check", "install-test", "smoke"]

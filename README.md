@@ -10,6 +10,19 @@ A git worktree isolates files, not runtime state. Two worktrees still fight over
 
 Prerequisites: Rex `0.1.0-preview.22` on Linux, `git`, and `ss` (iproute2). No other Rex version has been tried.
 
+One command (clones into `~/.config/rex/plugins/rex-worktree-ops` at the latest `v*` tag, re-run it to update):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-worktree-ops/main/install.sh | bash
+```
+
+Or from a clone: `bash install.sh`. Set `REF=v0.1.0` to pin a tag, branch or commit, `REX_CONFIG_DIR` to use a config directory other than `~/.config/rex`, and `REPO_URL` to install from a fork. There is no build step, so `NO_BUILD=1` is accepted and does nothing. The installer never edits `init.lua`: it prints the snippet below with your real plugin path, and you add it yourself. Run `bash install.sh --help` for the options.
+
+The curl one-liner has not been tested against the published repository (it is private); the installer itself is tested with a local fixture repo (`mise run install-test`).
+
+<details>
+<summary>Manual install</summary>
+
 ```sh
 git clone https://github.com/andrew-bierman/rex-worktree-ops ~/.config/rex/plugins/rex-worktree-ops
 ```
@@ -30,6 +43,8 @@ require("rex_worktree_ops").setup{
 
 rex.bind("ctrl+b>w", "worktree_new") -- optional; actions also show in the palette
 ```
+
+</details>
 
 Check it, then reload:
 
@@ -164,8 +179,9 @@ It starts a disposable Rex server with a private Unix socket, temporary home and
 The broader Linux smoke suite uses a running Rex server and binds fixed ports. Run one suite at a time per Rex host. It also covers pane environment, port discovery and a local PR-ref fixture.
 
 ```sh
-mise run check   # rex config check on test/smoke_init.lua
-mise run test    # check, then the broader Linux smoke tests
+mise run check          # rex config check on test/smoke_init.lua
+mise run install-test   # install.sh against a throwaway config dir (bash and git only)
+mise run test           # check, install-test, then the broader Linux smoke tests
 ```
 
 ## Related projects
