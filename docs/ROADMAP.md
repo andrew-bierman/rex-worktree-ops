@@ -22,15 +22,15 @@ Use `rxw-4av` to check the real picker against a disposable worktree. Capture th
 
 ### P2 Isolated lifecycle in required CI
 
-Extend the existing Linux `check` job to run `bash test/isolated.sh` with checksum-verified Rex 1.0.1 (API 31), or a newer explicitly verified pin, and a short private `TMPDIR`. Keep the existing checks and the job name required by the default-branch ruleset. Record the Rex version/API, the checkout SHA, and the stopped-socket result on the PR job. Before merge, show that a fixture failure reaches the required check result and then restore the passing PR head.
+Use `rxw-f8eji` to extend the existing Linux `check` job to run `bash test/isolated.sh` with checksum-verified Rex 1.0.1 (API 31), or a newer explicitly verified pin, and a short private `TMPDIR`. Keep the existing checks and the job name required by the default-branch ruleset. Record the Rex version/API, the checkout SHA, and the stopped-socket result on the PR job. Before merge, show that a fixture failure reaches the required check result and then restore the passing PR head.
 
 ### P3 Disposable install and recovery drill
 
-Update the install guidance to distinguish the tested fixture baseline from historical app compatibility. Confirm the checkout SHA selected by the documented pinning flow for the private repository. Install into a disposable config, load the documented `init.lua` snippet with the same Rex build as the candidate, and verify all four actions. Restore a recorded recovery SHA and validate the config again. Keep both SHA and config results in the PR and update the [release and recovery runbook](RELEASING.md). This drill covers installation and recovery. P1 covers the real picker.
+Use `rxw-02lkk` to update the install guidance to distinguish the tested fixture baseline from historical app compatibility. Confirm the checkout SHA selected by the documented pinning flow for the private repository. Install into a disposable config, load the documented `init.lua` snippet with the same Rex build as the candidate, and verify all four actions. Restore a recorded recovery SHA and validate the config again. Keep both SHA and config results in the PR and update the [release and recovery runbook](RELEASING.md). This drill covers installation and recovery. P1 covers the real picker.
 
 ### P4 First rollout decision
 
-After P2 and P3 merge, assemble one evidence record for a candidate reachable from `main`. Include its required CI result, isolated run, install and recovery proof, and connected-app evidence from P1 for that SHA. Record the approved candidate and recovery revisions and the remaining rollout steps. Keep the decision on hold until every result is present and Andrew approves the first rollout.
+After P2 and P3 merge, use `rxw-mcwlf` to assemble one evidence record for a candidate reachable from `main`. Include its required CI result, isolated run, install and recovery proof, and connected-app evidence from P1 (`rxw-4av`) for that SHA. Record the approved candidate and recovery revisions and the remaining rollout steps. The evidence PR records the decision. Activate the candidate only after every result is present and Andrew approves the first rollout.
 
 ## Later work
 

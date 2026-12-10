@@ -9,7 +9,13 @@ Use Bash, Git, jq, Python 3.9+, and a verified Rex binary. Rex 1.0.1 (API 31), 0
 Run the committed launcher with a short, private SSD-backed scratch directory and the verified binary on `PATH`. The launcher honors `TMPDIR` and otherwise uses a short path below the runner's cache directory. From the checkout, set `REX_BIN_DIR` to the directory containing the verified executable and `TMPDIR` to the private scratch directory.
 
 ```bash
-PATH="$REX_BIN_DIR:$PATH" TMPDIR="$TMPDIR" bash test/isolated.sh
+(
+  set -euo pipefail
+  : "${REX_BIN_DIR:?Set REX_BIN_DIR to the verified Rex binary directory}"
+  test -f "$REX_BIN_DIR/rex"
+  test -x "$REX_BIN_DIR/rex"
+  PATH="$REX_BIN_DIR:$PATH" TMPDIR="$TMPDIR" bash test/isolated.sh
+)
 ```
 
 The launcher checks the Unix endpoint, server PID, empty session list, and disabled Tailscale before exercising the plugin. It stubs port inventory and binds no TCP ports. Expect the stopped-socket verification at exit. For the installer test in a read-only sandbox, give the process a private writable home on SSD. That fixture creates its scratch directory under `~/.cache/rex-worktree-ops/tmp`.
