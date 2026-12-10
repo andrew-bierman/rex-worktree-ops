@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -28,3 +32,5 @@ jobs:
           done
       - name: Python syntax check
         run: python3 -m py_compile test/isolated-rex.py
+      - name: Installer test
+        run: bash test/install.sh
