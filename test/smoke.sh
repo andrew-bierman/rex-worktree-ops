@@ -79,7 +79,11 @@ run() { local act="$1"; shift; rex do "$INIT" -s "$SID" --action "$act" "$@" 2>&
 OUT="$(run worktree_new repo="$CACHE/repo" branch=feat/one focus=false)"
 echo "$OUT"
 [ "$(echo "$OUT" | jget slug)" = "feat-one" ] && ok "new: slug feat-one" || bad "new: slug" "$OUT"
-echo "$OUT" | grep -q "ephemeral range" && ok "new: warns that 43200 overlaps the ephemeral range" || bad "new: ephemeral warning"
+if [[ -r /proc/sys/net/ipv4/ip_local_port_range ]]; then
+  echo "$OUT" | grep -q "ephemeral range" && ok "new: warns that 43200 overlaps the ephemeral range" || bad "new: ephemeral warning"
+else
+  ok "new: ephemeral check skipped (no /proc/sys/net/ipv4/ip_local_port_range on this OS)"
+fi
 [ "$(echo "$OUT" | jget port_base)" = "43200" ] && ok "new: first port block 43200" || bad "new: port block"
 [ "$(echo "$OUT" | jget db_name)" = "wt_feat_one" ] && ok "new: db name" || bad "new: db name"
 check "new: worktree dir exists" test -e "$CACHE/worktrees/feat-one/.git"
@@ -91,10 +95,10 @@ done
 
 # 2. env injected into panes (tests pane is an interactive shell)
 sleep 1.5
-rex block send -s "$SID" -b wt.feat-one.tests 'printenv PORT_BASE DB_NAME DATABASE_URL REDIS_DB WORKTREE_PATH
+rex block send -s "$SID" -b wt.feat-one.tests 'printf "%s\n" "$PORT_BASE" "$DB_NAME" "$DATABASE_URL" "$REDIS_DB" "$WORKTREE_PATH"
 ' >/dev/null 2>&1
 sleep 1
-CAP="$(rex capture -s "$SID" -b wt.feat-one.tests --trim 2>&1)"
+CAP="$(rex capture -s "$SID" -b wt.feat-one.tests --unwrap --trim 2>&1)"
 echo "$CAP" | grep -q '^43200$' && ok "env: PORT_BASE in pane" || bad "env: PORT_BASE" "$CAP"
 echo "$CAP" | grep -q '^wt_feat_one$' && ok "env: DB_NAME in pane" || bad "env: DB_NAME"
 echo "$CAP" | grep -q 'postgres://localhost/wt_feat_one' && ok "env: templated DATABASE_URL" || bad "env: DATABASE_URL"

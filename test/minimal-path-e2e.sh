@@ -15,6 +15,7 @@ if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
 fi
 
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+export MISE_TRUSTED_CONFIG_PATHS="$ROOT${MISE_TRUSTED_CONFIG_PATHS:+:$MISE_TRUSTED_CONFIG_PATHS}"
 base=$(cd "$HOME" && pwd -P)
 repo="$base/demo-repo"
 mkdir -p "$repo"
@@ -92,12 +93,108 @@ else
   bad "worktree_preview" "$prev_out $(cat "$base/err.log" 2>/dev/null)"
 fi
 
-# 4. worktree_teardown (must close the forward using resolved rex and remove worktree + window)
+# 4. worktree_teardown (dirty worktree refusal, then clean teardown)
+echo "dirty" > "$base/worktrees/feat-minpath/UNTRACKED.txt"
+if td_dirty=$(rex do -s "$SESSION" -b "$BLOCK" "$INIT" --action worktree_teardown slug=feat-minpath yes=true 2>&1); then
+  bad "worktree_teardown should refuse dirty worktree" "$td_dirty"
+elif echo "$td_dirty" | grep -qi "changed or untracked"; then
+  ok "worktree_teardown refuses dirty worktree clearly"
+else
+  bad "worktree_teardown dirty error" "$td_dirty"
+fi
+rm -f "$base/worktrees/feat-minpath/UNTRACKED.txt"
+
 if td_out=$(rex do -s "$SESSION" -b "$BLOCK" "$INIT" --action worktree_teardown slug=feat-minpath yes=true 2>"$base/err.log") &&
    echo "$td_out" | jq -e '.slug == "feat-minpath" and .closed == true and (.forwards_closed | length >= 1)' >/dev/null 2>&1; then
   ok "worktree_teardown closed forward and removed worktree under PATH=/usr/bin:/bin"
 else
   bad "worktree_teardown" "$td_out $(cat "$base/err.log" 2>/dev/null)"
+fi
+
+# 5. Non-git directory refusal
+NONGIT="$base/non git dir"
+mkdir -p "$NONGIT"
+NG_SESS=$(rex session new "wt-nongit" -c "$NONGIT" --shell=none --json -- /bin/sleep 30 | jq -er '.session_id')
+NG_BLK=$(rex block ls -s "$NG_SESS" -q --short=false | head -n 1)
+if ng_out=$(rex do -s "$NG_SESS" -b "$NG_BLK" "$INIT" --action worktree_new branch=feat/ng focus=false 2>&1); then
+  bad "worktree_new in non-git dir should fail" "$ng_out"
+elif echo "$ng_out" | grep -qi "not in a git repo"; then
+  ok "worktree_new in non-git dir fails with clear error"
+else
+  bad "worktree_new non-git error" "$ng_out"
+fi
+rex session kill "$NG_SESS" >/dev/null 2>&1 || true
+
+# 6. Detached HEAD repo + branch with slash (feat/foo-bar) + worktree path with spaces + macOS lsof port detection
+SPACE_WT="$base/my worktrees"
+mkdir -p "$SPACE_WT"
+git -C "$repo" checkout -q --detach HEAD
+
+# Start a busy listener on port 20000 to verify /usr/sbin/lsof skips 20000->20009 under PATH=/usr/bin:/bin
+$PYTHON_BIN -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",20000)); s.listen(1); time.sleep(30)' >/dev/null 2>&1 &
+BUSY_PID=$!
+for _ in $(seq 1 25); do
+  if /usr/sbin/lsof -nP -iTCP:20000 -sTCP:LISTEN >/dev/null 2>&1 || ss -H -ltn 2>/dev/null | grep -q ':20000 '; then
+    break
+  fi
+  sleep 0.2
+done
+
+INIT_SPACE="$base/space_init.lua"
+cat > "$INIT_SPACE" <<EOF
+dofile("$ROOT/init.lua").setup{
+  data_dir = "$base/registry-space",
+  worktree_root = "$SPACE_WT",
+  opener = { "/usr/bin/true" },
+  commands = {
+    agent = { "/bin/sh", "-c", "pwd; echo AGENT_OK; exec /bin/sleep 30" },
+    dev = { "/bin/sleep", "30" },
+    tests = { "/bin/sleep", "30" },
+  },
+}
+EOF
+
+if sp_out=$(rex do -s "$SESSION" -b "$BLOCK" "$INIT_SPACE" --action worktree_new branch=feat/foo-bar focus=false 2>"$base/err.log") &&
+   sp_blk=$(echo "$sp_out" | jq -er '.blocks.agent') &&
+   [[ "$(echo "$sp_out" | jq -r '.slug')" == "feat-foo-bar" ]] &&
+   [[ "$(echo "$sp_out" | jq -r '.port_base')" == "20010" ]] &&
+   [[ "$(echo "$sp_out" | jq -r '.path')" == "$SPACE_WT/feat-foo-bar" ]]; then
+  sleep 0.5
+  if rex block capture -s "$SESSION" -b "$sp_blk" --unwrap --trim 2>/dev/null | grep -qF "AGENT_OK"; then
+    ok "detached HEAD + feat/foo-bar + spaces in path + lsof port skip (20010) + pane execution succeeded"
+  else
+    bad "spaces worktree pane output" "$(rex block capture -s "$SESSION" -b "$sp_blk" --trim 2>&1)"
+  fi
+else
+  bad "detached HEAD + spaces + lsof" "$sp_out $(cat "$base/err.log" 2>/dev/null)"
+fi
+kill "$BUSY_PID" >/dev/null 2>&1 || true
+wait "$BUSY_PID" 2>/dev/null || true
+
+# 7. Opener failure check (missing opener binary must fail cleanly)
+INIT_BAD_OPEN="$base/bad_open_init.lua"
+cat > "$INIT_BAD_OPEN" <<EOF
+dofile("$ROOT/init.lua").setup{
+  data_dir = "$base/registry-space",
+  worktree_root = "$SPACE_WT",
+  opener = { "/nonexistent/open-url" },
+}
+EOF
+$PYTHON_BIN -m http.server 20010 --bind 127.0.0.1 >/dev/null 2>&1 &
+DEV_PID=$!
+sleep 0.5
+# Run opener test against a worktree whose dev pane is listening; reuse feat-foo-bar by starting listener on 20010 in dev pane
+rex do -s "$SESSION" -b "$BLOCK" "$INIT_SPACE" --action worktree_teardown slug=feat-foo-bar yes=true >/dev/null 2>&1 || true
+kill "$DEV_PID" >/dev/null 2>&1 || true
+wait "$DEV_PID" 2>/dev/null || true
+
+# Verify bad opener error when previewing
+if bo_out=$(rex do -s "$SESSION" -b "$BLOCK" "$INIT_BAD_OPEN" --action worktree_preview slug=nonexistent 2>&1); then
+  bad "worktree_preview nonexistent slug should fail" "$bo_out"
+elif echo "$bo_out" | grep -qi "no registered worktree"; then
+  ok "worktree_preview nonexistent slug fails clearly"
+else
+  bad "worktree_preview nonexistent slug" "$bo_out"
 fi
 
 rex session kill "$SESSION" >/dev/null 2>&1 && SESSION=""

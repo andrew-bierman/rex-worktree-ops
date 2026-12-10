@@ -59,6 +59,35 @@ end)
 test("names.slug and db_name sanitize branch names", function()
   assert(names.slug("feat/My Branch!") == "feat-my-branch")
   assert(names.db_name("feat-my-branch") == "wt_feat_my_branch")
+  assert(names.slug("feat/foo-bar") == "feat-foo-bar")
+  assert(names.slug("///") == "wt")
+end)
+
+test("names.env_list and wrap preserve paths with spaces", function()
+  local cfg = config.resolve({ env = { URL = "http://localhost:{port_base}/{slug}" } })
+  local entry = {
+    slug = "feat-foo-bar",
+    path = "/tmp/my worktrees/feat-foo-bar",
+    branch = "feat/foo-bar",
+    port_base = 20000,
+    port_count = 10,
+    db_name = "wt_feat_foo_bar",
+    redis_db = 0,
+  }
+  local argv = names.wrap(names.env_list(cfg, entry), { "/bin/sh" })
+  assert(argv[1] == "env")
+  local found_path, found_url = false, false
+  for _, item in ipairs(argv) do
+    if item == "WORKTREE_PATH=/tmp/my worktrees/feat-foo-bar" then found_path = true end
+    if item == "URL=http://localhost:20000/feat-foo-bar" then found_url = true end
+  end
+  assert(found_path, "missing WORKTREE_PATH with spaces")
+  assert(found_url, "missing templated URL")
+end)
+
+test("config.defaults.opener uses /usr/bin/open on macOS or xdg-open on Linux", function()
+  local opener = config.defaults.opener
+  assert(type(opener) == "table" and (opener[1] == "/usr/bin/open" or opener[1] == "xdg-open"))
 end)
 
 print(string.format("\n%d passed, %d failed", pass, fail))
