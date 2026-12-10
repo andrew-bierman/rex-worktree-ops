@@ -23,13 +23,15 @@ jobs:
         run: |
           bash -n test/smoke.sh
           bash -n test/isolated.sh
+          bash -n test/minimal-path-e2e.sh
           bash -n test/install.sh
           bash -n install.sh
-      - name: LuaJIT syntax check
+      - name: LuaJIT syntax and unit tests
         run: |
           for f in init.lua lua/rex_worktree_ops/*.lua test/*.lua; do
             luajit -bl "$f" /dev/null
           done
+          luajit test/unit.lua
       - name: Python syntax check
         run: python3 -m py_compile test/isolated-rex.py
       - name: Installer test

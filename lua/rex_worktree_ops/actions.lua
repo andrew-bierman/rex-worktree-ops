@@ -74,11 +74,16 @@ local function resolve_repo(cfg, ctx, args)
     return git.main_repo(cfg, args.repo) or fail("not a git repository: " .. args.repo)
   end
   if ctx.block_id then
-    -- docs: reference/lua rex.block.call ; terminal method `pwd` (rex api list)
-    local r = rex.block.call(TERMINAL, "pwd", { block_id = ctx.block_id, session_id = ctx.session_id })
-    local dir = r and names.pwd_to_path(r.pwd)
+    -- docs: reference/lua rex.block.call ; terminal methods `pwd` and `process`
+    local ok, r = pcall(rex.block.call, TERMINAL, "pwd", { block_id = ctx.block_id, session_id = ctx.session_id })
+    local dir = ok and r and names.pwd_to_path(r.pwd)
     local repo = dir and git.main_repo(cfg, dir)
     if repo then return repo end
+    local pok, pinfo = pcall(rex.block.call, TERMINAL, "process", { block_id = ctx.block_id, session_id = ctx.session_id })
+    local fg_cwd = pok and type(pinfo) == "table" and type(pinfo.foreground) == "table"
+      and type(pinfo.foreground.cwd) == "string" and pinfo.foreground.cwd ~= "" and pinfo.foreground.cwd or nil
+    local prepo = fg_cwd and git.main_repo(cfg, fg_cwd)
+    if prepo then return prepo end
   end
   if #cfg.repos == 1 then return cfg.repos[1] end
   if #cfg.repos > 1 then
@@ -303,9 +308,34 @@ end
 
 -- worktree_preview ---------------------------------------------------------
 
-local function forwards(sid)
+-- Resolve the `rex` CLI even under a minimal launchd PATH=/usr/bin:/bin.
+local function resolve_rex_bin(cfg)
+  if cfg and cfg.rex_bin and cfg.rex_bin ~= "" then return cfg.rex_bin end
+  local home = os.getenv("HOME") or ""
+  local dirs, seen = {}, {}
+  local function add(d)
+    if d and d ~= "" and not seen[d] then
+      seen[d] = true
+      dirs[#dirs + 1] = d
+    end
+  end
+  for d in (os.getenv("PATH") or ""):gmatch("[^:]+") do add(d) end
+  if home ~= "" then add(home .. "/.local/bin") end
+  add("/opt/homebrew/bin")
+  add("/usr/local/bin")
+  add("/usr/bin")
+  add("/bin")
+  for _, dir in ipairs(dirs) do
+    local candidate = dir .. "/rex"
+    local r = rex.exec({ "test", "-f", candidate, "-a", "-x", candidate }, { timeout = 5 })
+    if r and r.ok then return candidate end
+  end
+  return "rex"
+end
+
+local function forwards(cfg, sid)
   -- docs: reference/cli `rex forward ls --json` (shape observed on the live server)
-  local r = rex.exec({ "rex", "forward", "ls", "--json", "--session", sid })
+  local r = rex.exec({ resolve_rex_bin(cfg), "forward", "ls", "--json", "--session", sid })
   if not r or not r.ok then return {} end
   local d = rex.json.decode(r.stdout)
   return d and d.forwards or {}
@@ -332,9 +362,10 @@ function M.preview(cfg)
       if not dev then fail("worktree has no dev pane registered") end
 
       -- Reuse a live forward that already targets this worktree's port block.
+      local rex_bin = resolve_rex_bin(cfg)
       local url
       local seen = {}
-      for _, f in ipairs(forwards(sid)) do
+      for _, f in ipairs(forwards(cfg, sid)) do
         seen[f.block_id] = true
         if not url and in_block(entry, forward_port(f)) and f.state ~= "orphaned" then
           url = "http://" .. f.listen
@@ -348,11 +379,11 @@ function M.preview(cfg)
         -- --no-open: the documented --url-only is stale on this server (spike).
         -- docs: reference/lua rex.exec.start ; reference/cli `rex forward open`
         local h, err = rex.exec.start(
-          { "rex", "forward", "open", "--no-open", "--session", sid, dev }, { detach = true })
+          { rex_bin, "forward", "open", "--no-open", "--session", sid, dev }, { detach = true })
         if not h then fail("could not start rex forward: " .. tostring(err)) end
         for _ = 1, 20 do -- up to ~6s
           local done = h:wait(0.3) -- nil, "timeout" while it still runs
-          for _, f in ipairs(forwards(sid)) do
+          for _, f in ipairs(forwards(cfg, sid)) do
             if not seen[f.block_id] and in_block(entry, forward_port(f)) then url = "http://" .. f.listen end
           end
           if url then break end
@@ -454,11 +485,11 @@ function M.teardown(cfg)
 
       -- 3. Forwards whose target port is in the block (closing the pane does not close them).
       local ids = {}
-      for _, f in ipairs(forwards(entry.session_id)) do
+      for _, f in ipairs(forwards(cfg, entry.session_id)) do
         if in_block(entry, forward_port(f)) then ids[#ids + 1] = f.block_id end
       end
       if #ids > 0 then
-        local cmd = { "rex", "forward", "close", "--session", entry.session_id }
+        local cmd = { resolve_rex_bin(cfg), "forward", "close", "--session", entry.session_id }
         for _, id in ipairs(ids) do cmd[#cmd + 1] = id end
         rex.exec(cmd) -- docs: reference/cli `rex forward close`
         result.forwards_closed = ids
