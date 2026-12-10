@@ -46,20 +46,36 @@ function M.save(cfg, data)
   return true
 end
 
--- Listening TCP ports on this machine, as a set. Best effort: `ss` (iproute2)
--- is Linux only; if it is missing the set is empty and only the registry is
--- consulted.
-function M.listening_ports()
-  -- docs: reference/lua rex.exec
-  local r = rex.exec({ "ss", "-H", "-ltn" })
+function M.parse_ss_ports(stdout)
   local set = {}
-  if not r or not r.ok then return set end
-  for line in r.stdout:gmatch("[^\n]+") do
+  for line in (stdout or ""):gmatch("[^\n]+") do
     local local_addr = line:match("^%S+%s+%S+%s+%S+%s+(%S+)")
     local port = local_addr and local_addr:match(":(%d+)$")
     if port then set[tonumber(port)] = true end
   end
   return set
+end
+
+function M.parse_lsof_ports(stdout)
+  local set = {}
+  for line in (stdout or ""):gmatch("[^\n]+") do
+    local port = line:match(":(%d+)%s+%(LISTEN%)")
+    if port then set[tonumber(port)] = true end
+  end
+  return set
+end
+
+-- Listening TCP ports on this machine, as a set. Uses `ss` on Linux and falls
+-- back to `lsof` (including `/usr/sbin/lsof` for minimal launchd PATH on macOS).
+function M.listening_ports()
+  -- docs: reference/lua rex.exec
+  local r = rex.exec({ "ss", "-H", "-ltn" })
+  if r and r.ok then return M.parse_ss_ports(r.stdout) end
+  for _, bin in ipairs({ "lsof", "/usr/sbin/lsof" }) do
+    local lr = rex.exec({ bin, "-nP", "-iTCP", "-sTCP:LISTEN" })
+    if lr and lr.ok then return M.parse_lsof_ports(lr.stdout) end
+  end
+  return {}
 end
 
 -- Lowest free block index whose ports are neither registered nor listening.

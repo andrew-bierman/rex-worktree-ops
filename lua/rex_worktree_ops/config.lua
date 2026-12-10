@@ -8,6 +8,19 @@ local function data_home()
   return os.getenv("XDG_DATA_HOME") or (home() .. "/.local/share")
 end
 
+local function default_opener()
+  local plist = io.open("/System/Library/CoreServices/SystemVersion.plist", "rb")
+  if plist then
+    plist:close()
+    local open_bin = io.open("/usr/bin/open", "rb")
+    if open_bin then
+      open_bin:close()
+      return { "/usr/bin/open" }
+    end
+  end
+  return { "xdg-open" }
+end
+
 M.defaults = {
   -- Registry of allocations: one JSON file, see docs/DESIGN.md "Registry format".
   data_dir = nil, -- default: $XDG_DATA_HOME/rex-worktree-ops
@@ -32,7 +45,9 @@ M.defaults = {
   -- Prefix of window and pane labels: <prefix>.<slug>.<role> (no colons!).
   label_prefix = "wt",
   -- argv that opens a URL for worktree_preview (open=true).
-  opener = { "xdg-open" },
+  opener = default_opener(),
+  -- Optional explicit path to the rex CLI (for minimal-PATH servers like launchd).
+  rex_bin = nil,
   -- Seconds allowed for EACH git call. This is not a total: custom actions
   -- have a 30s limit (UNTESTED here) and several git calls can add up past it.
   git_timeout = 8,
@@ -65,7 +80,7 @@ function M.resolve(opts)
   local cfg = {}
   for k, v in pairs(M.defaults) do cfg[k] = v end
   for k, v in pairs(opts or {}) do
-    if M.defaults[k] == nil and k ~= "data_dir" and k ~= "worktree_root" and k ~= "base_ref" then
+    if M.defaults[k] == nil and k ~= "data_dir" and k ~= "worktree_root" and k ~= "base_ref" and k ~= "rex_bin" then
       error("rex-worktree-ops: unknown option '" .. tostring(k) .. "'", 3)
     end
     if type(v) == "table" and type(M.defaults[k]) == "table" and k ~= "repos" and k ~= "opener" then
