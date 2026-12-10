@@ -1,44 +1,37 @@
 # Rex Worktree Ops go-live roadmap
 
-**Status on December 7, 2026 UTC: hold go-live.** The isolated base fixture passed on Rex 1.0.1 (API 31). Connected-app confirmation and installation, an SSD-backed fixture that runs directly from the checkout, and an enforced merge check remain open. The December 6 target has elapsed. Use the evidence below to set the next launch date.
+**Status on December 10, 2026 UTC. Hold the first rollout.** Releases exist, and GitHub requires a passing `check` on `main`. The current check covers syntax, Lua unit tests, and the installer fixture. It still needs to run the disposable Rex lifecycle test. The first rollout also needs an install and recovery drill and confirmation in a connected app on the same candidate revision.
 
-## Baseline and shipped work
-
-The post-triage base was `3a1f43d3c8d018e655df4aa5872366ace1b6c8c9` at 05:45:39 UTC. Between 05:45:05 and 05:45:42 UTC the private repository reported zero open PRs, zero open issues, zero milestones, and zero tags or releases. The PR baseline was empty, so triage required no mutations. The rig's existing confirmation and configured-repository work should be reconciled before filing follow-ups. [Upstream base](https://github.com/andrew-bierman/rex-worktree-ops/tree/3a1f43d3c8d018e655df4aa5872366ace1b6c8c9) · [PRs](https://github.com/andrew-bierman/rex-worktree-ops/pulls) · [Issues](https://github.com/andrew-bierman/rex-worktree-ops/issues) · [Milestones](https://github.com/andrew-bierman/rex-worktree-ops/milestones) · [Releases](https://github.com/andrew-bierman/rex-worktree-ops/releases)
+## Shipped and verified
 
 | Shipped | Evidence |
 | --- | --- |
-| Create a worktree from a new branch, an existing branch or a PR, allocate a port block and database/Redis names, and launch the initial panes with worktree variables. | [Actions and configuration](../README.md#actions), [merged configured-repository and pane coverage](https://github.com/andrew-bierman/rex-worktree-ops/pull/3) |
-| Inspect allocation and listening ports, and open or reuse a preview forward for the dev pane. | [Action contracts](../README.md#actions), [forwarding design](DESIGN.md#decisions) |
-| Refuse unsafe teardown, preserve branch and unrelated resources, and release the allocation after Git removes the worktree. | [Merged disposable teardown proof](https://github.com/andrew-bierman/rex-worktree-ops/pull/4), [review lessons](history/review-bug-classes-2026-11-24.md) |
+| Configured repositories, explicit base refs, and the three initial panes with worktree environment variables. | [Configured-repository coverage](https://github.com/andrew-bierman/rex-worktree-ops/pull/3) |
+| Safe teardown and a disposable server fixture that verifies cancellation, dirty refusal, clean removal, and preservation of adjacent resources. | [Fixture PR](https://github.com/andrew-bierman/rex-worktree-ops/pull/4) |
+| A checkout-based installer and two published releases. The latest tag is `v0.2.0`. | [Installer PR](https://github.com/andrew-bierman/rex-worktree-ops/pull/7), [releases](https://github.com/andrew-bierman/rex-worktree-ops/releases) |
+| The isolated runner honors `TMPDIR` and defaults to a short path in the cache. macOS portability work and a minimal-PATH test have merged. The Linux fixture is the baseline for this rollout. | [Portability changes](https://github.com/andrew-bierman/rex-worktree-ops/pull/11), [fixture follow-up](https://github.com/andrew-bierman/rex-worktree-ops/pull/12) |
+| GitHub Actions `check` passed on `ad73c30563798f769f4a2e57f467f367e114c5fa`. The active default-branch ruleset requires that check and a pull request. | [CI result](https://github.com/andrew-bierman/rex-worktree-ops/actions/runs/48474911281/job/148908002852), [branch rules](https://github.com/andrew-bierman/rex-worktree-ops/rules/29164427) |
 
-The private fixture registered four actions, created all three configured panes, exercised a simulated cancellation and dirty refusals before and during confirmation, then verified clean teardown, preservation of adjacent resources, and endpoint shutdown. It passed at 05:46:57 UTC on Rex 1.0.1 (API 31) and also passed on 0.1.0-preview.25 (API 24) and 1.0.2-preview.1 (API 37). The stock launcher forced `/tmp`, so the run used an SSD-backed scratch copy with one argument replaced. Rex 0.1.0-preview.22 (API 19) rejected `--no-fs` before startup. [Fixture](../test/isolated.sh) · [Runner instructions](../AGENTS.md#isolated-release-check)
+There were no open GitHub PRs, issues, or milestones when this slice was planned. The rig's configured-repository bead `rxw-yo0` overlaps shipped coverage. The connected-app acceptance stays with `rxw-4av`. [Pull requests](https://github.com/andrew-bierman/rex-worktree-ops/pulls) · [Issues](https://github.com/andrew-bierman/rex-worktree-ops/issues) · [Milestones](https://github.com/andrew-bierman/rex-worktree-ops/milestones)
 
 ## Launch blockers
 
 ### P1 Connected-app confirmation
 
-**Open.** The fixture substitutes the picker, so maintainers still need evidence that the supported app displays the confirmation and that the plugin loads from an actual Rex configuration file. Extend the existing confirmation work to run on a disposable server with a compatible connected client.
+Use `rxw-4av` to check the real picker against a disposable worktree. Capture the installed plugin SHA, server/API and client versions, and the four registered actions. Cancel once and verify that the worktree, registry entry, and panes persist. Then confirm clean teardown and verify that only the intended worktree, allocation, and window disappear. The isolated fixture substitutes the picker, so its green result leaves this gate open.
 
-**Closing proof.** Capture the installed plugin SHA, Rex server/API and client versions, and the config check with four actions. Cancel once and verify that the worktree, registry and pane persist. Confirm a clean teardown on the fixture and verify that only the intended worktree, allocation and window are removed.
+### P2 Isolated lifecycle in required CI
 
-### P2 Reproducible isolated runner
+Use `rxw-f8eji` to extend the existing Linux `check` job to run `bash test/isolated.sh` with checksum-verified Rex 1.0.1 (API 31), or a newer explicitly verified pin, and a short private `TMPDIR`. Keep the existing checks and the job name required by the default-branch ruleset. Record the Rex version/API, the checkout SHA, and the stopped-socket result on the PR job. Before merge, show that a fixture failure reaches the required check result and then restore the passing PR head.
 
-**Open.** The launcher hardcodes RAM-backed `/tmp`, and the Rex version named under README Install cannot start it. Before onboarding maintainers or CI, let the launcher honor an SSD root and document the verified binary and a clear compatibility check. Preserve the fixture's socket, process, state and shutdown checks.
+### P3 Disposable install and recovery drill
 
-**Closing proof.** On a fresh Linux checkout, run `bash test/isolated.sh` with a private SSD-backed `TMPDIR` and pinned Rex 1.0.1 (API 31). Verify that every fixture assertion and the stopped-socket check passes without editing the launcher or using the host server. In a negative run, an unsupported binary should produce an actionable startup error.
+Use `rxw-02lkk` to update the install guidance to distinguish the tested fixture baseline from historical app compatibility. Confirm the checkout SHA selected by the documented pinning flow for the private repository. Install into a disposable config, load the documented `init.lua` snippet with the same Rex build as the candidate, and verify all four actions. Restore a recorded recovery SHA and validate the config again. Keep both SHA and config results in the PR and update the [release and recovery runbook](RELEASING.md). This drill covers installation and recovery. P1 covers the real picker.
 
-### P3 Required merge check
+### P4 First rollout decision
 
-**Open.** GitHub reported zero Actions workflows, zero check runs and commit statuses on the base, no applicable rulesets, and an unprotected `main`. Repository maintainers should wire P2 into a Linux PR job and require its check on `main`. Product release decisions need proof tied to the actual PR head.
-
-**Closing proof.** Run the job against a PR head, verify the check and its recorded Rex version/API, and verify that the branch rule marks it required. Demonstrate on a disposable branch or test ruleset that a missing or failing result blocks a merge. [Actions](https://github.com/andrew-bierman/rex-worktree-ops/actions) · [Rules](https://github.com/andrew-bierman/rex-worktree-ops/rules)
+After P2 and P3 merge, use `rxw-mcwlf` to assemble one evidence record for a candidate reachable from `main`. Include its required CI result, isolated run, install and recovery proof, and connected-app evidence from P1 (`rxw-4av`) for that SHA. Record the approved candidate and recovery revisions and the remaining rollout steps. The evidence PR records the decision. Activate the candidate only after every result is present and Andrew approves the first rollout.
 
 ## Later work
 
-- Track follow-ups for reopening a worktree window, database setup hooks, and registry recovery. Scope these once launch evidence is complete. [Design follow-ups](DESIGN.md#not-implemented)
-- Broaden coverage for preview edge cases, Redis sharing, and platforms beyond Linux as needed. [Known limitations](../README.md#limitations)
-
-## Go-live decision
-
-Andrew can approve the first rollout once the blockers have recorded closing proof, the roadmap PR is merged, and the intended plugin revision has a passing isolated run and green required checks. Record the verified revision and recovery revision with the rollout. [Release and recovery](RELEASING.md)
+Reopening worktree windows, database setup hooks, registry recovery, and broader platform, forwarding, and Redis coverage remain follow-ups. [Design follow-ups](DESIGN.md#not-implemented) · [Known limitations](../README.md#limitations)
