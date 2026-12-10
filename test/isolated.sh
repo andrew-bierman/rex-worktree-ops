@@ -124,3 +124,11 @@ has_block "$neighbor" "$neighbor_block"
 git -C "$repo" worktree list --porcelain | grep -Fxq "worktree $unmanaged"
 test "$(cat "$unmanaged/fixture.txt")" = fixture
 echo 'PASS clean teardown removed only the registered worktree, allocation and fixture window'
+
+printf 'Fixture scratch mode and path: '
+stat --format '%a %n' -- "$TMPDIR"
+printf 'Fixture scratch device and filesystem: '
+findmnt --noheadings --target "$TMPDIR" --output SOURCE,FSTYPE
+lsblk --noheadings --output NAME,ROTA,TYPE
+echo 'INTENTIONAL FIXTURE FAILURE: verify CI check propagates the fixture exit' >&2
+exit 1
