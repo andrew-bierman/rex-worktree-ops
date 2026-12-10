@@ -1,6 +1,6 @@
 # Release and recovery
 
-Rex Worktree Ops ships as a Git checkout loaded by the Linux Rex server. On December 7, 2026, the repository had no tags, GitHub Releases, Actions workflows, or documented external deployment pipeline. The repository contains a Lua plugin and shell/Python fixtures. Apple signing and TestFlight are outside this release path. A connected Rex app is needed for the interaction smoke test in the roadmap. [Repository releases](https://github.com/andrew-bierman/rex-worktree-ops/releases) · [Roadmap](ROADMAP.md)
+Rex Worktree Ops ships as a Git checkout loaded by the Linux Rex server. GitHub Releases publish the checkout tags, and the Linux PR check runs syntax, Lua unit tests, and the installer fixture. The rollout uses the manual install and recovery steps below. The repository contains a Lua plugin and shell/Python fixtures. Apple signing and TestFlight are outside this release path. A connected Rex app is needed for the interaction smoke test in the roadmap. [Repository releases](https://github.com/andrew-bierman/rex-worktree-ops/releases) · [Roadmap](ROADMAP.md)
 
 ## Prerequisites and release proof
 
