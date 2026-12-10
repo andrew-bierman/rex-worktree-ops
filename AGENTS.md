@@ -4,35 +4,58 @@ Use the disposable fixture for release and PR evidence. `mise run test` calls th
 
 ## Isolated release check
 
-Use Bash, Git, jq, Python 3.9+, and a verified Rex binary. Rex 1.0.1 (API 31), 0.1.0-preview.25 (API 24), and 1.0.2-preview.1 (API 37) passed the baseline fixture. Rex 0.1.0-preview.22 (API 19) rejects `--no-fs`. Switching to a compatible binary in `PATH` is enough. Keep the launcher safeguards in place.
-
-Inspect `test/isolated-rex.py` at every tested revision. While it sets `dir="/tmp"`, make a private copy that substitutes the SSD root. Run this from the checkout with the absolute directory containing the verified binary in `REX_BIN_DIR`. Choose a short SSD path if `$HOME/.cache` is too long for the Unix socket.
+Use Bash, Git, jq, Python 3.9+, curl, GNU coreutils, tar, and findmnt on glibc-based Linux x86-64. The commands below use the same checksum-verified Rex 1.0.1 (API 31) archive and private SSD-backed scratch as CI. Run them from the checkout. [Vendor release metadata](https://blob.superlogical.com/api/releases/rex/stable)
 
 ```bash
 (
   set -euo pipefail
-  : "${REX_BIN_DIR:?Set REX_BIN_DIR to the verified Rex binary directory}"
-  test -f "$REX_BIN_DIR/rex"
-  test -x "$REX_BIN_DIR/rex"
-  scratch=$(mktemp -d "$HOME/.cache/rxw.XXXXXX")
-  trap 'rm -rf -- "$scratch"' EXIT
-  test "${#scratch}" -le 80
-  RXW_FIXTURE_TMP="$scratch" python3 - <<'PY'
-import os
-from pathlib import Path
+  if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo "The pinned Rex archive requires Linux x64" >&2
+    exit 1
+  fi
 
-source = Path("test/isolated-rex.py").read_text()
-assert source.count('dir="/tmp"') == 1
-scratch = Path(os.environ["RXW_FIXTURE_TMP"])
-(scratch / "isolated-rex.py").write_text(
-    source.replace('dir="/tmp"', 'dir=os.environ["RXW_FIXTURE_TMP"]')
-)
-PY
-  PATH="$REX_BIN_DIR:$PATH" RXW_FIXTURE_TMP="$scratch" TMPDIR="$scratch" \
-    python3 -I "$scratch/isolated-rex.py" bash "$PWD/test/isolated.sh" --fixture
+  cache=$(realpath -m -- "$HOME/.cache")
+  if [[ "$cache" == /tmp || "$cache" == /tmp/* ]]; then
+    echo "Fixture scratch must be outside /tmp ($cache)" >&2
+    exit 1
+  fi
+  mkdir -p -- "$cache"
+  filesystem=$(findmnt --noheadings --target "$cache" --output FSTYPE)
+  case "$filesystem" in
+    tmpfs|ramfs|devtmpfs|hugetlbfs)
+      echo "Fixture scratch requires SSD-backed storage ($cache is $filesystem)" >&2
+      exit 1
+      ;;
+  esac
+  scratch=$(mktemp -d "$cache/rxw.XXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if (( $(printf %s "$scratch" | wc -c) > 80 )); then
+    echo "Fixture scratch path exceeds 80 bytes ($scratch)" >&2
+    exit 1
+  fi
+
+  url=https://blob.superlogical.com/download/rex/stable/fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0/rex-linux-amd64.tar.gz
+  digest=5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac
+  archive="$scratch/rex-linux-amd64.tar.gz"
+  curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$archive" "$url"
+  printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+  tar -xzf "$archive" -C "$scratch" rex
+  if [[ ! -f "$scratch/rex" || ! -x "$scratch/rex" ]]; then
+    echo "Verified archive did not provide an executable rex" >&2
+    exit 1
+  fi
+  export PATH="$scratch:$PATH"
+  if [[ $(command -v rex) != "$scratch/rex" ]]; then
+    echo "PATH did not select the provisioned rex" >&2
+    exit 1
+  fi
+  TMPDIR="$scratch" bash test/isolated.sh
 )
 ```
 
-Once the committed launcher honors `TMPDIR`, use the same short SSD scratch root and verified binary with `bash test/isolated.sh`. The launcher checks the Unix endpoint, server PID, empty session list and disabled Tailscale before exercising the plugin. The fixture stubs port inventory and binds no TCP ports. Expect the stopped-socket verification at exit.
+Expect `Isolated Rex 1.0.1 (API 31)` and `Verified empty fixture session list and stopped socket`. The launcher checks the Unix endpoint, server PID, empty session list, and disabled Tailscale before exercising the plugin. The fixture stubs port inventory and binds no TCP ports.
 
 Record the tested commit, exact command, Rex version/API and exit status in the PR. The fixture covers four-action registration, configured creation, simulated cancellation, two dirty refusals, clean teardown and preservation of adjacent resources. Record connected-app interactions and live port/forward behavior separately when exercised. See the [design review checklist](docs/history/review-bug-classes-2026-11-24.md#review-checklist-for-this-repo) and [release runbook](docs/RELEASING.md).
