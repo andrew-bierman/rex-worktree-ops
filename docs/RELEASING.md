@@ -1,58 +1,96 @@
 # Release and recovery
 
-Rex Worktree Ops ships as a Git checkout loaded by the Linux Rex server. On December 7, 2026, the repository had no tags, GitHub Releases, Actions workflows, or documented external deployment pipeline. The repository contains a Lua plugin and shell/Python fixtures. Apple signing and TestFlight are outside this release path. A connected Rex app is needed for the interaction smoke test in the roadmap. [Repository releases](https://github.com/andrew-bierman/rex-worktree-ops/releases) · [Roadmap](ROADMAP.md)
+Rex Worktree Ops ships as a pinned Git checkout loaded by the Linux Rex server. Use the authenticated install and recovery steps below. The [drill evidence](release-evidence/pinned-install-recovery.md) records the tested pins, commands, and observed results. The [roadmap](ROADMAP.md#p1-connected-app-confirmation) tracks the connected-app check.
 
 ## Prerequisites and release proof
 
-Use Linux, Git and `ss` from iproute2. The isolated check also needs Bash, jq and Python 3.9+. Start from Rex 1.0.1 (API 31), the stable build verified on the roadmap baseline. For a different Rex build, record its version and API with `rex version` and repeat the fixture. Obtain the binary from the vendor and verify the archive checksum against release metadata. [Rex Linux installation](https://www.superlogical.com/rex/docs/linux/installation) · [Stable build metadata](https://blob.superlogical.com/api/releases/rex/stable)
+Use Linux, Bash, Git, `ss` from iproute2, and authorized read access to the private `andrew-bierman/rex-worktree-ops` repository. Configure your authorized Git credential helper for GitHub HTTPS before cloning. Use Rex 1.0.1 (API 31) from a checksum-verified vendor archive. For a different Rex build, record its version and API with `rex version` and repeat the config and release checks. The isolated release check also needs jq, Python 3.9+, curl, GNU coreutils, tar, and findmnt on glibc-based Linux x86-64. [Rex Linux installation](https://www.superlogical.com/rex/docs/linux/installation) · [Stable build metadata](https://blob.superlogical.com/api/releases/rex/stable)
 
-Run the [isolated release check](../AGENTS.md#isolated-release-check) on the exact candidate commit and record the command, Rex version/API, and exit status. On the PR, record required checks and reviews for its actual head. Verify branch rules separately when GitHub shows an empty check list. A passing isolated run covers server-side lifecycle behavior. The [connected-app gate](ROADMAP.md#p1-connected-app-confirmation) tracks confirmation in the real client.
+Run the [isolated release check](../AGENTS.md#isolated-release-check) on the exact candidate. Record the command, Rex version and API, and exit status. Confirm that the required checks and reviews, including the Linux CI `check` job, apply to the actual PR head. Verify branch rules separately when GitHub shows an empty required-check list.
 
 ## Install or upgrade
 
-Use the exact commit approved for installation. Confirm it is reachable from upstream `main` before checkout and keep the previous known-good SHA for recovery.
+Use a full commit SHA approved for installation and record a previously verified full SHA for recovery. For a rehearsal, first select a private SSD-backed scratch root, point `XDG_CONFIG_HOME` at its config directory, and isolate Rex's home, data, cache, state, runtime, and temporary paths as shown in the [drill evidence](release-evidence/pinned-install-recovery.md). Use a private Unix endpoint with autostart disabled and finish after the recovery check.
+
+In a Bash session, define the checkout and config paths and clone if necessary. Run the remaining commands in the same session. The checkout guard checks the repo root, origin, and cleanliness before either revision change.
 
 ```bash
-plugin="$HOME/.config/rex/plugins/rex-worktree-ops"
-: "${approved_commit:?Set approved_commit to the full approved commit SHA}"
-if [ ! -e "$plugin" ]; then
-  git clone https://github.com/andrew-bierman/rex-worktree-ops.git "$plugin" || exit 1
+config_root=${XDG_CONFIG_HOME:-"$HOME/.config"}/rex
+plugin="$config_root/plugins/rex-worktree-ops"
+rxw_init="$config_root/init.lua"
+upstream=https://github.com/andrew-bierman/rex-worktree-ops.git
+
+if [[ ! -e "$plugin" ]]; then
+  git clone "$upstream" "$plugin" || exit 1
 fi
-plugin=$(cd -P -- "$plugin" && pwd -P) || exit 1
-top_level=$(git -C "$plugin" rev-parse --show-toplevel) || exit 1
-test "$top_level" = "$plugin" || exit 1
-status=$(git -C "$plugin" status --porcelain) || exit 1
-test -z "$status" || exit 1
-git -C "$plugin" fetch origin main || exit 1
-git -C "$plugin" merge-base --is-ancestor "$approved_commit" FETCH_HEAD || exit 1
-previous_commit=$(git -C "$plugin" rev-parse HEAD) || exit 1
-printf 'Previous plugin checkout %s\n' "$previous_commit"
-git -C "$plugin" checkout --detach "$approved_commit" || exit 1
-git -C "$plugin" rev-parse HEAD
+
+check_plugin_checkout() {
+  local plugin_dir top_level origin status
+  plugin_dir=$(cd -P -- "$plugin" && pwd -P) || return 1
+  top_level=$(git -C "$plugin" rev-parse --show-toplevel) || return 1
+  origin=$(git -C "$plugin" remote get-url origin) || return 1
+  status=$(git -C "$plugin" status --porcelain --untracked-files=normal) || return 1
+  if [[ "$top_level" != "$plugin_dir" || "$origin" != "$upstream" || -n "$status" ]]; then
+    echo "Expected a clean Worktree Ops checkout at the configured plugin path" >&2
+    return 1
+  fi
+}
 ```
 
-On first install, back up the Rex config if it exists and add the plugin setup from [README Install](../README.md#install). On upgrade, reuse the existing setup. In a config that registers several plugins, confirm the Worktree Ops setup contributes its four actions using the fixture and verify the four named actions in the app.
+To rehearse an upgrade from the verified recovery revision in a fresh clone, run the checkout block in [Recover](#recover) first. Set `approved_commit` to the approved full SHA and pin the candidate.
 
 ```bash
-rex config check "$HOME/.config/rex/init.lua"
+(
+  set -euo pipefail
+  : "${approved_commit:?Set approved_commit to the full approved commit SHA}"
+  [[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]]
+  check_plugin_checkout
+  git -C "$plugin" fetch origin main
+  git -C "$plugin" merge-base --is-ancestor "$approved_commit" FETCH_HEAD
+  previous_commit=$(git -C "$plugin" rev-parse HEAD)
+  printf 'Previous plugin checkout %s\n' "$previous_commit"
+  git -C "$plugin" checkout --detach "$approved_commit"
+  installed_commit=$(git -C "$plugin" rev-parse HEAD)
+  test "$installed_commit" = "$approved_commit"
+  printf 'Installed plugin checkout %s\n' "$installed_commit"
+)
 ```
 
-After the check passes, run `rex --autostart=false -S "$approved_socket" config reload` on the server host using the approved local Unix endpoint. Use the same Rex build for the config check and the target server. On a separate throwaway session, verify `worktree_new`, `worktree_ports`, `worktree_preview` and `worktree_teardown` are available before relying on them. Record the installed SHA, config-check result, and any connected-app evidence.
+If the checkout block fails or `Installed plugin checkout` does not show the approved full SHA, stop before editing or validating the Rex config.
+
+On first install, back up the Rex config if it exists and add the [README setup](../README.md#install) to `$rxw_init`. On upgrade, reuse the existing setup. Set `rex_binary` to the absolute path to the verified Rex executable and `rxw_endpoint` to the intended Unix endpoint, such as `unix:///path/to/rex.sock`.
+
+```bash
+"$rex_binary" --autostart=false -S "$rxw_endpoint" config check "$rxw_init"
+```
+
+Expect exit 0 and `actions: 4` for a config that only loads Worktree Ops. The [drill evidence](release-evidence/pinned-install-recovery.md#action-registration) shows how to check the four names when Rex reports the count alone.
+
+For an authorized live install, use the same Rex build as the target server and run `"$rex_binary" --autostart=false -S "$rxw_endpoint" config reload` after the check passes. Verify `worktree_new`, `worktree_ports`, `worktree_preview`, and `worktree_teardown` in a throwaway session. Record the installed SHA, config-check result, and connected-app observations.
 
 ## Recover
 
-If the candidate fails config validation, restore the previous checkout before reloading. If it fails after activation, restore the last verified plugin SHA, check the config, then reload the approved target server again.
+If validation or activation fails, restore the last independently verified plugin SHA in the same checkout. Set `known_good_commit` to that full SHA.
 
 ```bash
-plugin="$HOME/.config/rex/plugins/rex-worktree-ops"
-: "${known_good_commit:?Set known_good_commit to the previously verified plugin SHA}"
-plugin=$(cd -P -- "$plugin" && pwd -P) || exit 1
-top_level=$(git -C "$plugin" rev-parse --show-toplevel) || exit 1
-test "$top_level" = "$plugin" || exit 1
-status=$(git -C "$plugin" status --porcelain) || exit 1
-test -z "$status" || exit 1
-git -C "$plugin" checkout --detach "$known_good_commit" || exit 1
-rex config check "$HOME/.config/rex/init.lua"
+(
+  set -euo pipefail
+  : "${known_good_commit:?Set known_good_commit to the previously verified plugin SHA}"
+  [[ "$known_good_commit" =~ ^[0-9a-f]{40}$ ]]
+  check_plugin_checkout
+  git -C "$plugin" checkout --detach "$known_good_commit"
+  restored_commit=$(git -C "$plugin" rev-parse HEAD)
+  test "$restored_commit" = "$known_good_commit"
+  printf 'Restored plugin checkout %s\n' "$restored_commit"
+)
 ```
 
-If first-time setup caused the problem, remove its addition from `init.lua` or restore the pre-install backup if it still reflects the rest of the desired configuration. Recheck and reload. Preserve worktrees and the allocation registry for diagnosis. Record the restored revision and config-check result.
+If the checkout block fails or `Restored plugin checkout` does not show the known-good full SHA, stop before validating the Rex config.
+
+Repeat the config check with the same executable, config, endpoint, and environment.
+
+```bash
+"$rex_binary" --autostart=false -S "$rxw_endpoint" config check "$rxw_init"
+```
+
+If the setup itself failed, remove its addition from `init.lua` or restore the config backup if it still reflects the desired configuration, then check it again. If the failed candidate had already been activated on the live server, reload the approved endpoint after the restored config passes. Preserve worktrees and the allocation registry for diagnosis. Record the restored SHA and config-check result.

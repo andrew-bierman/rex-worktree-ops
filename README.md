@@ -8,29 +8,16 @@ A git worktree isolates files, not runtime state. Two worktrees still fight over
 
 ## Install
 
-Prerequisites: Rex `0.1.0-preview.22` on Linux, `git`, and `ss` (iproute2). No other Rex version has been tried.
+Use Linux, Bash, Git, `ss` from iproute2, and authorized read access to the private `andrew-bierman/rex-worktree-ops` repository. Use Rex 1.0.1 (API 31) from a checksum-verified vendor archive. Configure your Git credential helper and follow the [authenticated pinning instructions](docs/RELEASING.md#install-or-upgrade). See the runbook for [validation and recovery](docs/RELEASING.md#recover) and the [verified drill](docs/release-evidence/pinned-install-recovery.md).
 
-One command (clones into `~/.config/rex/plugins/rex-worktree-ops` at the latest `v*` tag, re-run it to update):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-worktree-ops/main/install.sh | bash
-```
-
-Or from a clone: `bash install.sh`. Set `REF=v0.1.0` to pin a tag, branch or commit, `REX_CONFIG_DIR` to use a config directory other than `~/.config/rex`, and `REPO_URL` to install from a fork. There is no build step, so `NO_BUILD=1` is accepted and does nothing. The installer never edits `init.lua`: it prints the snippet below with your real plugin path, and you add it yourself. Run `bash install.sh --help` for the options.
-
-The curl one-liner has not been tested against the published repository (it is private); the installer itself is tested with a local fixture repo (`mise run install-test`).
-
-<details>
-<summary>Manual install</summary>
-
-```sh
-git clone https://github.com/andrew-bierman/rex-worktree-ops ~/.config/rex/plugins/rex-worktree-ops
-```
-
-Add this to `~/.config/rex/init.lua` (the installer never edits it for you):
+Add this to `${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua` after pinning the plugin.
 
 ```lua
-local dir = os.getenv("HOME") .. "/.config/rex/plugins/rex-worktree-ops/lua/"
+local config_home = os.getenv("XDG_CONFIG_HOME")
+if not config_home or config_home == "" then
+  config_home = os.getenv("HOME") .. "/.config"
+end
+local dir = config_home .. "/rex/plugins/rex-worktree-ops/lua/"
 package.path = dir .. "?.lua;" .. dir .. "?/init.lua;" .. package.path
 
 require("rex_worktree_ops").setup{
@@ -44,18 +31,15 @@ require("rex_worktree_ops").setup{
 rex.bind("ctrl+b>w", "worktree_new") -- optional; actions also show in the palette
 ```
 
-</details>
+Run the config check only after the runbook's pinning block succeeds and `Installed plugin checkout` shows the approved full SHA. Set `rex_binary` to the verified executable's absolute path and `rxw_endpoint` to the intended Unix endpoint. Use the `rxw_init` path from the pinning instructions.
 
-Check it, then reload:
-
-```sh
-rex config check
-rex config reload
+```bash
+"$rex_binary" --autostart=false -S "$rxw_endpoint" config check "$rxw_init"
 ```
 
-`rex config check` should report `actions: 4`. `setup{}` only registers actions, so the check has no side effects.
+For a config that only loads Worktree Ops, expect `actions: 4`. Follow the [runbook](docs/RELEASING.md#install-or-upgrade) for authorized activation after validation. The [recovery steps](docs/RELEASING.md#recover) restore the verified revision and repeat the check.
 
-Another way to load it: `dofile("/abs/path/rex-worktree-ops/init.lua")` returns the same module and fixes `package.path` itself. A smoke test covers that. A real `~/.config/rex/init.lua` with the `package.path` snippet above has not been run (see Limitations).
+From an authenticated clone, `bash install.sh --help` describes the optional installer. The installer prints a setup snippet and leaves `init.lua` for you to edit. Its automated test uses a local fixture repo. The remote curl installer is unverified against the private repository.
 
 ## Quick start
 
@@ -158,7 +142,6 @@ What is not enforced, and what has not been tested.
 Not verified by any test (the smoke tests always pass arguments and run against a live server in a throwaway session):
 
 - App rendering and real user interaction for `rex.ui.pick` and `rex.ui.input`. The isolated test substitutes a teardown confirmation picker.
-- Running from a real `~/.config/rex/init.lua`. Tests use `rex do` and `rex config check`.
 - Opening a browser (`open=true`). Tests use `open=false`.
 - The repository picker used with multiple configured repositories.
 - Checking out an existing remote-only branch (git DWIM). Tests create new branches and a fake PR ref.
@@ -168,13 +151,13 @@ Not verified by any test (the smoke tests always pass arguments and run against 
 
 ## Testing
 
-Run the isolated release check with Rex, Git, jq and Python 3.9+ on PATH.
-
-```sh
-bash test/isolated.sh
-```
-
-It starts a disposable Rex server with a private Unix socket, temporary home and no restored state. A generated repository and inert panes exercise configured worktree creation, mocked picker cancellation, dirty refusal before and after confirmation, and clean teardown. Teardown must preserve the original branch, an independently created worktree and a second fixture session. The test uses an empty port-inventory stub and does not create forwards. Verified with Rex 0.1.0-preview.25 (API 24).
+Run the [isolated release check](AGENTS.md#isolated-release-check) with the
+pinned, checksum-verified Rex 1.0.1 (API 31) executable. The Linux CI
+`check` job runs the fixture against the PR head. The fixture starts a
+disposable Rex server with a private Unix socket, temporary home, and no
+restored state. It verifies configured worktree creation, mocked picker
+cancellation, dirty refusal before and after confirmation, and clean
+teardown while preserving adjacent worktrees and sessions.
 
 The broader Linux smoke suite uses a running Rex server and binds fixed ports. Run one suite at a time per Rex host. It also covers pane environment, port discovery and a local PR-ref fixture.
 
