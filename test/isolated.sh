@@ -76,7 +76,7 @@ still_registered() {
   for block in "${managed_blocks[@]}"; do has_block "$origin" "$block"; done
 }
 
-rex config check "$ROOT/test/isolated_init.lua" | grep -qx 'actions: 4'
+rex config check "$ROOT/test/isolated_init.lua" | grep -Fx 'actions: 4' >/dev/null
 created=$(run_action unused worktree_new branch=fixture focus=false)
 jq -e --arg entry "$entry" '.slug == "fixture" and .path == $entry and (.blocks | length == 3)' \
   <<< "$created" >/dev/null

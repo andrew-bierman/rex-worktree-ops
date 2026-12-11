@@ -17,8 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install LuaJIT
-        run: sudo apt-get update && sudo apt-get install -y luajit
+      - name: Install LuaJIT and jq
+        run: sudo apt-get update && sudo apt-get install -y luajit jq
       - name: Shell syntax check
         run: |
           bash -n test/smoke.sh
@@ -36,3 +36,67 @@ jobs:
         run: python3 -m py_compile test/isolated-rex.py
       - name: Installer test
         run: bash test/install.sh
+      - name: Check out pull request head for the fixture
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Isolated Rex lifecycle fixture
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          actual_sha=$(git rev-parse HEAD)
+          echo "Fixture checkout SHA $actual_sha"
+          if [[ "$actual_sha" != "$EXPECTED_SHA" ]]; then
+            echo "Expected fixture checkout SHA $EXPECTED_SHA" >&2
+            exit 1
+          fi
+          if [[ "$RUNNER_ARCH" != X64 ]]; then
+            echo "The pinned Rex archive requires Linux x64 ($RUNNER_ARCH)" >&2
+            exit 1
+          fi
+
+          # Pinned Rex 1.0.1 (API 31) Linux x64 glibc release.
+          # Source https://blob.superlogical.com/api/releases/rex/stable
+          cache=$(realpath -m -- "$HOME/.cache")
+          if [[ "$cache" == /tmp || "$cache" == /tmp/* ]]; then
+            echo "Fixture scratch must be outside /tmp ($cache)" >&2
+            exit 1
+          fi
+          mkdir -p -- "$cache"
+          filesystem=$(findmnt --noheadings --target "$cache" --output FSTYPE)
+          case "$filesystem" in
+            tmpfs|ramfs|devtmpfs|hugetlbfs)
+              echo "Fixture scratch requires SSD-backed storage ($cache is $filesystem)" >&2
+              exit 1
+              ;;
+          esac
+          scratch=$(mktemp -d "$cache/rxw.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          if (( $(printf %s "$scratch" | wc -c) > 80 )); then
+            echo "Fixture scratch path exceeds 80 bytes ($scratch)" >&2
+            exit 1
+          fi
+
+          url=https://blob.superlogical.com/download/rex/stable/fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0/rex-linux-amd64.tar.gz
+          digest=5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac
+          archive="$scratch/rex-linux-amd64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$archive" "$url"
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$scratch" rex
+          if [[ ! -f "$scratch/rex" || ! -x "$scratch/rex" ]]; then
+            echo "Verified archive did not provide an executable rex" >&2
+            exit 1
+          fi
+          export PATH="$scratch:$PATH"
+          if [[ $(command -v rex) != "$scratch/rex" ]]; then
+            echo "PATH did not select the provisioned rex" >&2
+            exit 1
+          fi
+          TMPDIR="$scratch" bash test/isolated.sh
