@@ -56,6 +56,12 @@ With `XDG_CONFIG_HOME="$scratch/config"`, set `approved_commit` and `known_good_
 
 The endpoint had no socket after each config check. The drill ended before activation.
 
+## Checkout guard replay
+
+The updated runbook blocks passed Bash syntax checks and were replayed in an authenticated disposable clone. For both pinning and recovery, a short SHA exited 1 and an unavailable full SHA exited 128. With `status.showUntrackedFiles=no`, plain porcelain output was empty for a checkout containing `review-untracked.txt`. Explicit untracked-file reporting found the file, and both checkout blocks refused it with exit 1. Each refusal occurred before switching revisions.
+
+After removing the test file, the install and recovery blocks reported the expected full SHAs listed above. Rex config validation exited 0 with `actions: 4` on both revisions. The config checksum matched after recovery, and the disposable endpoint had no socket after either check.
+
 ## Action registration
 
 Rex reported the action count. The following separate `$scratch/registration.lua` forwarded each registration to the original Rex API and checked the exact names while loading the candidate config.

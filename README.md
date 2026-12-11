@@ -31,7 +31,7 @@ require("rex_worktree_ops").setup{
 rex.bind("ctrl+b>w", "worktree_new") -- optional; actions also show in the palette
 ```
 
-Set `rex_binary` to the verified executable's absolute path and `rxw_endpoint` to the intended Unix endpoint. Use the `rxw_init` path from the pinning instructions.
+Run the config check only after the runbook's pinning block succeeds and `Installed plugin checkout` shows the approved full SHA. Set `rex_binary` to the verified executable's absolute path and `rxw_endpoint` to the intended Unix endpoint. Use the `rxw_init` path from the pinning instructions.
 
 ```bash
 "$rex_binary" --autostart=false -S "$rxw_endpoint" config check "$rxw_init"

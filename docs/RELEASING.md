@@ -29,7 +29,7 @@ check_plugin_checkout() {
   plugin_dir=$(cd -P -- "$plugin" && pwd -P) || return 1
   top_level=$(git -C "$plugin" rev-parse --show-toplevel) || return 1
   origin=$(git -C "$plugin" remote get-url origin) || return 1
-  status=$(git -C "$plugin" status --porcelain) || return 1
+  status=$(git -C "$plugin" status --porcelain --untracked-files=normal) || return 1
   if [[ "$top_level" != "$plugin_dir" || "$origin" != "$upstream" || -n "$status" ]]; then
     echo "Expected a clean Worktree Ops checkout at the configured plugin path" >&2
     return 1
@@ -55,6 +55,8 @@ To rehearse an upgrade from the verified recovery revision in a fresh clone, run
   printf 'Installed plugin checkout %s\n' "$installed_commit"
 )
 ```
+
+If the checkout block fails or `Installed plugin checkout` does not show the approved full SHA, stop before editing or validating the Rex config.
 
 On first install, back up the Rex config if it exists and add the [README setup](../README.md#install) to `$rxw_init`. On upgrade, reuse the existing setup. Set `rex_binary` to the absolute path to the verified Rex executable and `rxw_endpoint` to the intended Unix endpoint, such as `unix:///path/to/rex.sock`.
 
@@ -82,6 +84,8 @@ If validation or activation fails, restore the last independently verified plugi
   printf 'Restored plugin checkout %s\n' "$restored_commit"
 )
 ```
+
+If the checkout block fails or `Restored plugin checkout` does not show the known-good full SHA, stop before validating the Rex config.
 
 Repeat the config check with the same executable, config, endpoint, and environment.
 
