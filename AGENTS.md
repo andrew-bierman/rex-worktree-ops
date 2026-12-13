@@ -4,24 +4,58 @@ Use the disposable fixture for release and PR evidence. `mise run test` calls th
 
 ## Isolated release check
 
-Use Bash, Git, jq, Python 3.9+, and a verified Rex binary. Rex 1.0.1 (API 31), 0.1.0-preview.25 (API 24), and 1.0.2-preview.1 (API 37) passed the baseline fixture. Rex 0.1.0-preview.22 (API 19) rejects `--no-fs`. Switching to a compatible binary in `PATH` is enough. Keep the launcher safeguards in place.
-
-Run the committed launcher with a short, private SSD-backed scratch directory and the verified binary on `PATH`. The launcher honors `TMPDIR` and otherwise uses a short path below the runner's cache directory. From the checkout, set `REX_BIN_DIR` to the directory containing the verified executable and `TMPDIR` to the private scratch directory.
+Use Bash, Git, jq, Python 3.9+, curl, GNU coreutils, tar, and findmnt on glibc-based Linux x86-64. The commands below use the same checksum-verified Rex 1.0.1 (API 31) archive and private SSD-backed scratch as CI. Run them from the checkout. [Vendor release metadata](https://blob.superlogical.com/api/releases/rex/stable)
 
 ```bash
 (
   set -euo pipefail
-  : "${REX_BIN_DIR:?Set REX_BIN_DIR to the verified Rex binary directory}"
-  test -f "$REX_BIN_DIR/rex"
-  test -x "$REX_BIN_DIR/rex"
-  PATH="$REX_BIN_DIR:$PATH" TMPDIR="$TMPDIR" bash test/isolated.sh
+  if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo "The pinned Rex archive requires Linux x64" >&2
+    exit 1
+  fi
+
+  cache=$(realpath -m -- "$HOME/.cache")
+  if [[ "$cache" == /tmp || "$cache" == /tmp/* ]]; then
+    echo "Fixture scratch must be outside /tmp ($cache)" >&2
+    exit 1
+  fi
+  mkdir -p -- "$cache"
+  filesystem=$(findmnt --noheadings --target "$cache" --output FSTYPE)
+  case "$filesystem" in
+    tmpfs|ramfs|devtmpfs|hugetlbfs)
+      echo "Fixture scratch requires SSD-backed storage ($cache is $filesystem)" >&2
+      exit 1
+      ;;
+  esac
+  scratch=$(mktemp -d "$cache/rxw.XXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if (( $(printf %s "$scratch" | wc -c) > 80 )); then
+    echo "Fixture scratch path exceeds 80 bytes ($scratch)" >&2
+    exit 1
+  fi
+
+  url=https://blob.superlogical.com/download/rex/stable/fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0/rex-linux-amd64.tar.gz
+  digest=5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac
+  archive="$scratch/rex-linux-amd64.tar.gz"
+  curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$archive" "$url"
+  printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+  tar -xzf "$archive" -C "$scratch" rex
+  if [[ ! -f "$scratch/rex" || ! -x "$scratch/rex" ]]; then
+    echo "Verified archive did not provide an executable rex" >&2
+    exit 1
+  fi
+  export PATH="$scratch:$PATH"
+  if [[ $(command -v rex) != "$scratch/rex" ]]; then
+    echo "PATH did not select the provisioned rex" >&2
+    exit 1
+  fi
+  TMPDIR="$scratch" bash test/isolated.sh
 )
 ```
 
-The launcher checks the Unix endpoint, server PID, empty session list, and disabled Tailscale before exercising the plugin. It stubs port inventory and binds no TCP ports. Expect the stopped-socket verification at exit. For the installer test in a read-only sandbox, give the process a private writable home on SSD. That fixture creates its scratch directory under `~/.cache/rex-worktree-ops/tmp`.
+Expect `Isolated Rex 1.0.1 (API 31)` and `Verified empty fixture session list and stopped socket`. The launcher checks the Unix endpoint, server PID, empty session list, and disabled Tailscale before exercising the plugin. The fixture stubs port inventory and binds no TCP ports.
 
 Record the tested commit, exact command, Rex version/API and exit status in the PR. The fixture covers four-action registration, configured creation, simulated cancellation, two dirty refusals, clean teardown and preservation of adjacent resources. Record connected-app interactions and live port/forward behavior separately when exercised. See the [design review checklist](docs/history/review-bug-classes-2026-11-24.md#review-checklist-for-this-repo) and [release runbook](docs/RELEASING.md).
-
-## Go-live planning
-
-Check the actual GitHub Actions job and the default-branch ruleset before scheduling merge-check work. A required green job covers the commands it ran for that SHA. Match its steps to the release gates in the roadmap, and check the latest release tag before documenting what the installer selects. Reconcile existing acceptance beads before filing a replacement.
