@@ -37,7 +37,7 @@ Run the config check only after the runbook's pinning block succeeds and `Instal
 "$rex_binary" --autostart=false -S "$rxw_endpoint" config check "$rxw_init"
 ```
 
-For a config that only loads Worktree Ops, expect `actions: 4`. Follow the [runbook](docs/RELEASING.md#install-or-upgrade) for authorized activation after validation. The [recovery steps](docs/RELEASING.md#recover) restore the verified revision and repeat the check.
+For a config that only loads Worktree Ops, expect `actions: 5`. Put the verified Rex binary on your shell's `PATH` for the examples below. The Rex server also resolves `git`, `mkdir`, `rmdir`, `test`, `sleep`, and `env` through its own `PATH`. Activate the pinned checkout and verify the intended endpoint using the [release runbook](docs/RELEASING.md#install-or-upgrade).
 
 From an authenticated clone, `bash install.sh --help` describes the optional installer. The installer prints a setup snippet and leaves `init.lua` for you to edit. Its automated test uses a local fixture repo. The remote curl installer is unverified against the private repository.
 
@@ -82,6 +82,7 @@ Run an action from the palette, a key binding, or `rex do FILE --action NAME k=v
 | Action | Args | What it does |
 | --- | --- | --- |
 | `worktree_new` | `repo? branch? pr? base? focus?` | Picks a new branch, an existing branch or a PR. Runs `git worktree add`, reserves a port block and DB name, opens the window (agent shell left, dev over tests on the right). A PR is fetched from `pull/N/head` into local branch `pr-N`. |
+| `worktree_open` | `slug` | Reopens a registered, ready linked checkout in the invocation session. Reuses its runtime allocation and returns the existing window when it is already open. |
 | `worktree_ports` | `slug? interactive?` | Shows each allocation joined with the live listening ports per pane. Flags ports outside the block. Returns the data as the action result. |
 | `worktree_preview` | `slug? open?` | Runs `rex forward open --no-open` on the dev pane, then opens the URL. Reuses an existing forward. Needs exactly one listening port in the dev pane. |
 | `worktree_teardown` | `slug? yes? discard_ignored?` | Removes the worktree if it is safe (see below). `yes=true` skips only the confirmation. `discard_ignored=true` accepts deleting gitignored files. |
@@ -93,6 +94,26 @@ Teardown refuses when the worktree is dirty (untracked files count), has unpushe
 Headless runs need all arguments supplied explicitly. Without a connected app, Rex `0.1.0-preview.22` reports `cannot show prompt (unsupported)` for the teardown prompt and leaves the worktree in place. Pass `yes=true` only when you intend to remove the worktree, and use `interactive=false` with `worktree_ports` to return the list without opening the palette.
 
 An isolated Linux trial on that Rex version verified config loading, the quick-start layout, port discovery, and teardown. Confirmation in a connected app still needs testing.
+
+## Reopen a worktree
+
+After a Rex restart or manual window closure, choose an existing session on the same Rex server and pass the exact registered slug. Use the pinned install's `rxw_init` and intended Unix endpoint from the release runbook.
+
+```sh
+rex --autostart=false -S "$rxw_endpoint" do "$rxw_init" -s "$session" --action worktree_open slug=feat-one
+```
+
+An `opened` result includes the new session, window, and role-to-block IDs. The unfocused window starts fresh agent, dev, and tests commands in the registered checkout with the same ports, database name, and Redis allocation. Existing files and commits stay in place. Terminal processes and scrollback from the prior window are outside this action's scope. An `already_open` result identifies the recorded window, including when it lives in another session on that server or a pane was closed.
+
+If registration is incomplete or Git reports a different checkout or branch, inspect the recorded path and branch before retrying. A busy registry means another action holds the write lock. A failed Rex inventory or view makes ownership uncertain. Retry after the active action finishes or the endpoint responds. An unresolved creation gives a pending reopen diagnostic.
+
+### Pending reopen recovery
+
+The files below are beside `registry.json` in the configured `data_dir`.
+
+1. Confirm that the action has stopped and that no create, open, or teardown action is active against the registry. If cancellation left `registry.json.lock` behind, remove the empty lock directory with `rmdir` after confirming it is abandoned.
+2. Read `registry.json.reopen.<slug>.json`. It records the destination session ID, expected label, and any exact replacement window ID returned by Rex. Use `rex --autostart=false -S "$rxw_endpoint" session ls --json` and `rex --autostart=false -S "$rxw_endpoint" window ls -s "$destination_id" --json` to inspect the intended server. A matching label is a candidate for inspection. Verify its exact session and window IDs and its ownership before closing it.
+3. If the ready registry entry already points to the live replacement with the recorded exact IDs, repeat `worktree_open` to clear the pending record. Otherwise, retain the pending file until you can confirm that the attempt produced no live replacement or verify that the exact replacement has closed. Back up the pending file before clearing it, then retry with the original slug. Teardown of that slug remains blocked while the pending record exists.
 
 ## Configuration
 
@@ -128,12 +149,11 @@ The plugin keeps a JSON registry of worktrees and port blocks. Block `i` owns `p
 
 What is not enforced, and what has not been tested.
 
-- Only the three initial panes get the variables. A pane opened later, or after a Rex restart, has none. A shell rc file can override them. All three roles share the same `PORT` (= `PORT_BASE`). Rex has no session-level env or hook that would fix this.
+- Only the panes created by `worktree_new` or `worktree_open` get the variables. A shell rc file can override them. All three roles share the same `PORT` (= `PORT_BASE`).
 - Ports are reserved, not enforced. A process can still bind elsewhere; `worktree_ports` flags it. The allocator uses `ss` on Linux and cannot see UDP or ports not yet bound. Blocks inside the kernel's ephemeral range can be taken by any outgoing connection, hence the default of 20000 and the warning.
 - `REDIS_DB` is the block index mod 16. From the 17th concurrent worktree on it is shared with an earlier one. `worktree_new` returns a warning, and isolation then rests on `REDIS_PREFIX`, which many clients ignore.
-- `git_timeout` is per call. `worktree_new` chains several git calls, `rex.exec` calls and `new_window`, so nothing bounds the total. The documented 30 second limit for config actions is not enforced by `rex do` and is untested. If it kicks in mid-way, a registry entry stays `creating` with a possibly half-made worktree. `worktree_teardown` clears such entries, and errors inside the action release the reservation.
-- The registry has no file locking (Lua has none). Writes are atomic renames and never yield between read and write. Two Rex servers sharing one data dir could still race.
-- Restarting Rex or closing a window by hand leaves a registry entry. `worktree_teardown` handles it. There is no action to re-open the window.
+- `git_timeout` applies to each Git call. A cancelled create can leave a `creating` entry for inspection and teardown. A cancelled reopen can leave a pending record and abandoned lock. See [pending reopen recovery](#pending-reopen-recovery).
+- Use one local Rex server and one plugin version at a time for a registry. Registry writers share a lock directory and publish by atomic rename. Window ownership checks are scoped to the selected Rex server.
 - `pr-N` branches are read-only fetches of the PR head, not tracking the contributor's fork. Re-running `worktree_new` for a PR force-updates a kept `pr-N` (the old tip stays in the reflog). It refuses if `pr-N` is checked out in another worktree. A clean, review-only PR checkout can be torn down. Any new local commit blocks teardown.
 - The ports view is a palette list. Rex has no panel or status API and no server-wide ports method, so the plugin queries each pane.
 - Empty Lua tables encode as `{}` in JSON, so empty lists in action results appear as `{}`.
@@ -154,10 +174,10 @@ Not verified by any test (the smoke tests always pass arguments and run against 
 Run the [isolated release check](AGENTS.md#isolated-release-check) with the
 pinned, checksum-verified Rex 1.0.1 (API 31) executable. The Linux CI
 `check` job runs the fixture against the PR head. The fixture starts a
-disposable Rex server with a private Unix socket, temporary home, and no
-restored state. It verifies configured worktree creation, mocked picker
-cancellation, dirty refusal before and after confirmation, and clean
-teardown while preserving adjacent worktrees and sessions.
+disposable Rex server with a private Unix socket and isolated home. It pins
+the candidate in the documented installation layout, restarts the owned
+server, and verifies reopen, replay, pane environment, registry protection,
+and teardown while preserving an adjacent worktree and session.
 
 The broader Linux smoke suite uses a running Rex server and binds fixed ports. Run one suite at a time per Rex host. It also covers pane environment, port discovery and a local PR-ref fixture.
 

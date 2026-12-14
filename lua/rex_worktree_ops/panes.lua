@@ -18,8 +18,8 @@ local function shell_argv()
 end
 
 -- Env reaches ONLY these initial panes, as a wrapper on their first command.
--- Panes the user opens later (split, new tab) and panes after a Rex restart
--- get none of it; no session- or window-level env or hook was found in the
+-- Panes the user opens later (split, new tab) get none of it. Reopening uses
+-- this layout again. No session- or window-level env or hook was found in the
 -- docs or `rex api list`. A shell rc file can also override the variables,
 -- since the shell starts inside `env`. All roles share the same PORT.
 local function pane(cfg, entry, role)
