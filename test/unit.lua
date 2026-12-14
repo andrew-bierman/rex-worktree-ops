@@ -5,6 +5,7 @@ package.path = here .. "/lua/?.lua;" .. here .. "/lua/?/init.lua;" .. package.pa
 local config = require("rex_worktree_ops.config")
 local registry = require("rex_worktree_ops.registry")
 local names = require("rex_worktree_ops.names")
+local git = require("rex_worktree_ops.git")
 
 local pass, fail = 0, 0
 local function test(name, fn)
@@ -88,6 +89,37 @@ end)
 test("config.defaults.opener uses /usr/bin/open on macOS or xdg-open on Linux", function()
   local opener = config.defaults.opener
   assert(type(opener) == "table" and (opener[1] == "/usr/bin/open" or opener[1] == "xdg-open"))
+end)
+
+test("registered checkout requires a linked root, matching repo and branch", function()
+  local entry = { path = "/fixture/feature worktree", repo = "/fixture/repo", branch = "feature" }
+  local prefix, branch, common = "", "feature", "/fixture/repo/.git"
+  local previous = rex
+  rex = { exec = function(argv)
+    local result = { ok = true }
+    if argv[4] == "worktree" then
+      result.stdout = "worktree /fixture/repo\0branch refs/heads/main\0\0"
+        .. "worktree /fixture/feature worktree\0branch refs/heads/" .. branch .. "\0\0"
+    elseif argv[5] == "--show-prefix" then
+      result.stdout = prefix .. "\n" .. argv[3] .. "\n"
+    else
+      result.stdout = argv[3] == entry.repo and "/fixture/repo/.git" or common
+    end
+    return result
+  end }
+  local ok, err = pcall(function()
+    assert(git.validate_registered({}, entry))
+    prefix = "nested/"
+    assert(not git.validate_registered({}, entry))
+    prefix, branch = "", "other"
+    assert(not git.validate_registered({}, entry))
+    branch, common = "feature", "/fixture/other/.git"
+    assert(not git.validate_registered({}, entry))
+    entry.path = entry.repo
+    assert(not git.validate_registered({}, entry))
+  end)
+  rex = previous
+  assert(ok, err)
 end)
 
 print(string.format("\n%d passed, %d failed", pass, fail))
