@@ -1,4 +1,4 @@
--- The four worktree actions. Each factory takes the resolved config and returns
+-- Each worktree action factory takes the resolved config and returns
 -- a rex.action spec. Docs: customize/actions (spec, args, ctx), customize/ui
 -- (rex.ui.input / rex.ui.pick; prompts only work inside an action's run).
 --
@@ -46,6 +46,29 @@ end
 local function load_registry(cfg)
   local data, err = registry.load(cfg)
   return data or fail(err)
+end
+
+local function is_string(value)
+  return type(value) == "string" and value ~= ""
+end
+
+local function block_roles(window)
+  if type(window) ~= "table" or not is_string(window.window_id) then
+    return nil, "missing window ID"
+  end
+  if type(window.block_ids) ~= "table" or #window.block_ids ~= #panes.ROLES then
+    return nil, "expected three block IDs"
+  end
+  local blocks, seen = {}, {}
+  for i, role in ipairs(panes.ROLES) do
+    local id = window.block_ids[i]
+    if not is_string(id) or seen[id] then return nil, "missing or duplicate block ID" end
+    blocks[role], seen[id] = id, true
+  end
+  for i in pairs(window.block_ids) do
+    if type(i) ~= "number" or not panes.ROLES[i] then return nil, "invalid block ID array" end
+  end
+  return blocks
 end
 
 -- Entry named by args.slug, or chosen from a list. nil if cancelled.
@@ -163,15 +186,26 @@ function M.new(cfg)
         fail("no base ref: the repo has no origin/HEAD, main or master. Set base_ref in setup{} or pass base=REF.")
       end
 
-      -- 2. Reserve slug + ports + DB name. No yields between load and save, so
-      --    concurrent actions cannot take the same block (see DESIGN.md).
-      assert(registry.ensure_dir(cfg))
       local busy = registry.listening_ports()
-      local data = load_registry(cfg)
-      registry.reap_stale(data, os.time(), cfg.stale_creating_seconds or 600)
-      local slug = registry.unique_slug(data, names.slug(branch))
-      local index, port_base = registry.allocate(cfg, data, busy)
-      if not index then fail(port_base) end
+      local entry = registry.with_lock(cfg, function()
+        local data = load_registry(cfg)
+        registry.reap_stale(data, os.time(), cfg.stale_creating_seconds or 600)
+        local slug = registry.unique_slug(data, names.slug(branch))
+        local index, port_base = registry.allocate(cfg, data, busy)
+        if not index then fail(port_base) end
+        data.last_reservation = (data.last_reservation or 0) + 1
+        local reserved = {
+          slug = slug, repo = repo, path = worktree_path(cfg, repo, slug), branch = branch,
+          base = base, index = index, port_base = port_base, port_count = cfg.port_block_size,
+          db_name = names.db_name(slug), redis_db = index % 16, session_id = sid,
+          blocks = {}, created_at = os.time(), status = "creating", pr_head_sha = pr_head_sha,
+          reservation_id = data.last_reservation,
+        }
+        data.entries[slug] = reserved
+        assert(registry.save(cfg, data))
+        return reserved
+      end)
+      local slug, index, port_base = entry.slug, entry.index, entry.port_base
       local warnings = {}
       local ew = config.ephemeral_warning(cfg)
       if ew then warnings[#warnings + 1] = ew end
@@ -179,57 +213,228 @@ function M.new(cfg)
         warnings[#warnings + 1] = ("block index %d: REDIS_DB (index mod 16) = %d is shared with worktree %d;"
           .. " isolation there relies on REDIS_PREFIX alone"):format(index, index % 16, index - 16)
       end
-      local entry = {
-        slug = slug, repo = repo, path = worktree_path(cfg, repo, slug), branch = branch,
-        base = base, index = index, port_base = port_base, port_count = cfg.port_block_size,
-        db_name = names.db_name(slug), redis_db = index % 16, session_id = sid,
-        blocks = {}, created_at = os.time(), status = "creating", pr_head_sha = pr_head_sha,
-      }
-      data.entries[slug] = entry
-      assert(registry.save(cfg, data))
-
-      local function release()
-        local d = load_registry(cfg)
-        d.entries[slug] = nil
-        registry.save(cfg, d)
-      end
-
-      -- 3-4. Worktree and window. Any error (not only a failed git call) must
-      --      release the reservation, or it leaks a port block and slug.
-      local w, err
-      local ok, perr = pcall(function()
+      local ok, result = pcall(registry.with_lock, cfg, function()
+        local data = load_registry(cfg)
+        if not registry.same_entry(data.entries[slug], entry) then
+          fail("creation reservation for " .. slug .. " changed; inspect worktree_ports")
+        end
+        local function release()
+          data.entries[slug] = nil
+          assert(registry.save(cfg, data))
+        end
         local r = git.add_worktree(cfg, repo, entry.path, branch, mode, base)
         if not r.ok then
           release()
           fail("git worktree add failed: " .. r.stderr)
         end
 
-        -- 4. The window. docs: reference/lua rex.session.new_window
-        w, err = rex.session.new_window{
+        local w, err = rex.session.new_window{
           session_id = sid, window_label = cfg.label_prefix .. "." .. slug,
           layout = panes.layout(cfg, entry), focus = args.focus,
         }
         if not w then
-          release()
-          git.remove_worktree(cfg, repo, entry.path)
+          if git.remove_worktree(cfg, repo, entry.path).ok then release() end
           fail("could not open the window: " .. tostring(err))
         end
-        for i, role in ipairs(panes.ROLES) do entry.blocks[role] = w.block_ids[i] end
-        entry.window_id, entry.status = w.window_id, "ready"
-        local d = load_registry(cfg)
-        d.entries[slug] = entry
-        assert(registry.save(cfg, d))
-      end)
+        -- Store an exact window ID on the creating entry so teardown can
+        -- recover it if the response contains invalid block IDs.
+        if is_string(w.window_id) then entry.window_id = w.window_id end
+        local blocks, why = block_roles(w)
+        if not blocks then
+          data.entries[slug] = entry
+          assert(registry.save(cfg, data))
+          fail("invalid Rex window response: " .. why)
+        end
+        entry.blocks, entry.status, entry.reservation_id = blocks, "ready", nil
+        data.entries[slug] = entry
+        local saved, save_err = registry.save(cfg, data)
+        if not saved then
+          rex.session.close_window{ session_id = sid, window_id = w.window_id }
+          fail("cannot publish the new worktree: " .. tostring(save_err))
+        end
+        return entry
+      end, 6)
       if not ok then
-        pcall(release)
-        error(perr, 0)
+        fail(tostring(result) .. "; inspect " .. slug .. " with worktree_ports before retrying creation")
       end
 
       return {
         slug = slug, path = entry.path, branch = branch, port_base = port_base,
         port_range_end = port_base + entry.port_count - 1, db_name = entry.db_name,
-        window_id = w.window_id, blocks = entry.blocks, warnings = warnings,
+        window_id = result.window_id, blocks = result.blocks, warnings = warnings,
       }
+    end,
+  }
+end
+
+-- worktree_open ------------------------------------------------------------
+
+local function require_ready(entry, slug)
+  if entry.status ~= "ready" then fail("worktree '" .. slug .. "' is not ready; inspect its registration") end
+  local function integer(value, low, high)
+    return type(value) == "number" and value >= low and value <= high and value % 1 == 0
+  end
+  if entry.slug ~= slug or not is_string(entry.branch) or not is_string(entry.path)
+    or not is_string(entry.repo) or entry.path:sub(1, 1) ~= "/" or entry.repo:sub(1, 1) ~= "/"
+    or not integer(entry.port_base, 1, 65535) or not integer(entry.port_count, 1, 65536 - entry.port_base)
+    or not integer(entry.index, 0, 65535) or not integer(entry.redis_db, 0, 15)
+    or not is_string(entry.db_name) or not is_string(entry.session_id) or not is_string(entry.window_id)
+    or type(entry.blocks) ~= "table" then
+    fail("incomplete registration for '" .. slug .. "'; inspect its checkout, allocation and Rex IDs")
+  end
+end
+
+local function index_ids(list, key)
+  if type(list) ~= "table" then return nil end
+  local found, length = {}, #list
+  for i, item in pairs(list) do
+    if type(i) ~= "number" or i % 1 ~= 0 or i < 1 or i > length
+      or type(item) ~= "table" or not is_string(item[key]) or found[item[key]] then
+      return nil
+    end
+    found[item[key]] = true
+  end
+  for i = 1, length do
+    if list[i] == nil then return nil end
+  end
+  return found
+end
+
+local function attempt(fn, ...)
+  local ok, value, err = pcall(fn, ...)
+  if not ok then return nil, value end
+  return value, err
+end
+
+local function sessions()
+  local result, err = attempt(rex.call, "session.list")
+  local ids = type(result) == "table" and index_ids(result.sessions, "session_id")
+  return ids or nil, err or "malformed session.list response"
+end
+
+local function view_windows(sid)
+  local view, err = attempt(rex.session.view, { session_id = sid })
+  if not view then return nil, err or "session view failed", true end
+  local windows = type(view) == "table" and view.session_id == sid and index_ids(view.windows, "window_id")
+  return windows or nil, "malformed session.view response"
+end
+
+local function recorded_window_live(entry, invoking_sid)
+  local ids, problem = sessions()
+  if not ids then return nil, problem end
+  if not ids[entry.session_id] then return false end
+  if entry.session_id ~= invoking_sid then
+    local attached, err = attempt(rex.call, "session.attach_all", { event_scope = "session" })
+    if type(attached) ~= "table" then return nil, err or "session.attach_all failed" end
+  end
+  local windows, err, view_failed = view_windows(entry.session_id)
+  if windows then return windows[entry.window_id] == true end
+  if view_failed then
+    local fresh = sessions()
+    if fresh and not fresh[entry.session_id] then return false end
+  end
+  return nil, err
+end
+
+local function pending_recovery(slug, problem)
+  fail("retryable: reopen of '" .. slug .. "' needs inspection (" .. tostring(problem)
+    .. "); see Pending reopen recovery in README.md")
+end
+
+local function clear_pending(cfg, slug)
+  local cleared, err = registry.clear_pending(cfg, slug)
+  if not cleared then pending_recovery(slug, err) end
+end
+
+local function open_result(status, entry)
+  return {
+    status = status, slug = entry.slug, session_id = entry.session_id,
+    window_id = entry.window_id, blocks = entry.blocks,
+  }
+end
+
+function M.open(cfg)
+  return {
+    name = "worktree_open",
+    title = "Worktree: Open registered checkout",
+    description = "Open a registered checkout in the current Rex session with its existing runtime allocation.",
+    category = "Worktrees",
+    keywords = "git worktree reopen resume",
+    args = { slug = "string" },
+    run = function(ctx, args)
+      local sid = need_session(ctx)
+      local slug = args.slug
+      if not is_string(slug) or not slug:match("^[%w%-]+$") then fail("pass an exact registered slug=SLUG") end
+      return registry.with_lock(cfg, function()
+        local entry = load_registry(cfg).entries[slug]
+        if type(entry) ~= "table" then fail("no registered worktree '" .. slug .. "'") end
+        require_ready(entry, slug)
+        local valid, why = git.validate_registered(cfg, entry)
+        if not valid then fail("cannot open '" .. slug .. "': " .. why .. "; inspect the registered checkout") end
+
+        local live, lookup_err = recorded_window_live(entry, sid)
+        if live == nil then fail("retryable: cannot confirm the recorded Rex window: " .. tostring(lookup_err)) end
+        local pending, pending_err = registry.pending(cfg, slug)
+        if pending_err then pending_recovery(slug, pending_err) end
+        if live then
+          if pending and pending.slug == slug and pending.session_id == entry.session_id
+            and pending.window_id == entry.window_id then clear_pending(cfg, slug) end
+          return open_result("already_open", entry)
+        end
+        if pending then pending_recovery(slug, "a previous window creation has an unresolved outcome") end
+
+        local before, view_err = view_windows(sid)
+        if not before then fail("retryable: cannot inspect the invocation session: " .. tostring(view_err)) end
+        local label = cfg.label_prefix .. "." .. slug
+        local layout = panes.layout(cfg, entry)
+        pending = { slug = slug, session_id = sid, label = label }
+        assert(registry.save_pending(cfg, pending))
+        local window, create_err = attempt(rex.session.new_window, {
+          session_id = sid, window_label = label, layout = layout, focus = false,
+        })
+        local returned = type(window) == "table" and window.window_id
+        if not is_string(returned) or before[returned]
+          or (window.session_id ~= nil and window.session_id ~= sid) then
+          if not window then
+            local fresh = sessions()
+            if fresh and not fresh[sid] then
+              clear_pending(cfg, slug)
+              fail("retryable: the invocation session disappeared: " .. tostring(create_err))
+            end
+          end
+          pending_recovery(slug, create_err or "Rex did not provide an attributable window ID")
+        end
+
+        pending.window_id = returned
+        local recorded, record_err = attempt(registry.save_pending, cfg, pending)
+        local blocks, block_err = block_roles(window)
+        local data, load_err = attempt(registry.load, cfg)
+        local problem = record_err or block_err or load_err
+        if recorded and blocks and data then
+          if registry.same_entry(data.entries[slug], entry) then
+            entry = data.entries[slug]
+            entry.session_id, entry.window_id, entry.blocks = sid, returned, blocks
+            local saved, save_err = attempt(registry.save, cfg, data)
+            if saved then
+              clear_pending(cfg, slug)
+              return open_result("opened", entry)
+            end
+            problem = save_err
+          else
+            problem = "the registry entry changed during reopen"
+          end
+        end
+
+        attempt(rex.session.close_window, { session_id = sid, window_id = returned })
+        local after = view_windows(sid)
+        local fresh
+        if not after then fresh = sessions() end
+        if (after and not after[returned]) or (fresh and not fresh[sid]) then
+          clear_pending(cfg, slug)
+          fail("retryable: could not reopen '" .. slug .. "': " .. tostring(problem) .. " (replacement closed)")
+        end
+        pending_recovery(slug, tostring(problem) .. "; inspect Rex session " .. sid .. ", window " .. returned)
+      end)
     end,
   }
 end
@@ -422,15 +627,19 @@ function M.teardown(cfg)
     run = function(ctx, args)
       local entry = choose_entry(cfg, args, "Tear down which worktree?")
       if not entry then return end
-      local exists = io.open(entry.path .. "/.git", "r")
-      if exists then exists:close() end
 
       -- Safety checks. A worktree already deleted by hand skips them. They run
       -- once before the prompt (fail fast) and again right before removal,
       -- because the prompt can stay open while an agent keeps writing.
-      local ignored = {}
       local function checks()
-        if not exists then return end
+        local marker, marker_err, marker_code = io.open(entry.path .. "/.git", "r")
+        if not marker then
+          if registry.missing_file(marker_err, marker_code) then
+            return false, {}
+          end
+          fail("cannot inspect worktree Git marker: " .. tostring(marker_err))
+        end
+        marker:close()
         local dirty, why = git.dirty(cfg, entry.path)
         if dirty == nil then fail("cannot read worktree status: " .. tostring(why)) end
         if dirty then fail("refusing: " .. entry.slug .. " has " .. why .. ". Commit or discard them first.") end
@@ -441,7 +650,6 @@ function M.teardown(cfg)
         -- `git status` but `git worktree remove` deletes them.
         local list, ierr = git.ignored(cfg, entry.path)
         if not list then fail("cannot list ignored files: " .. tostring(ierr)) end
-        ignored = list
         if #list > 0 and not args.discard_ignored then
           local shown = {}
           for i = 1, math.min(#list, 8) do shown[i] = list[i] end
@@ -449,10 +657,11 @@ function M.teardown(cfg)
             .. table.concat(shown, ", ") .. (#list > 8 and ", ..." or "")
             .. ". Copy what you need, or pass discard_ignored=true to delete them.")
         end
+        return true, list
       end
-      checks()
 
       if not args.yes then
+        local _, ignored = checks()
         local ok = ui_pick{ title = "Remove " .. entry.slug .. "?", items = {
           { id = "no", title = "Cancel", icon = "clock" },
           { id = "yes", title = "Remove " .. entry.path .. ", close panes, free " .. entry.port_base .. "-"
@@ -460,48 +669,57 @@ function M.teardown(cfg)
               .. (#ignored > 0 and (" (discards " .. #ignored .. " ignored path(s))") or ""), icon = "gear" },
         } }
         if ok ~= "yes" then return { cancelled = true } end
-        checks() -- state may have changed while the prompt was open
       end
 
-      local result = { slug = entry.slug, closed = false, forwards_closed = {}, discarded_ignored = #ignored }
+      return registry.with_lock(cfg, function()
+        local data = load_registry(cfg)
+        if not registry.same_entry(data.entries[entry.slug], entry) then
+          fail("retryable: registration changed after selecting '" .. entry.slug .. "'; select it again")
+        end
+        local pending, pending_err = registry.pending(cfg, entry.slug)
+        if pending or pending_err then
+          pending_recovery(entry.slug, pending_err or "teardown is blocked until the prior attempt is resolved")
+        end
+        local exists, ignored = checks()
+        local result = { slug = entry.slug, closed = false, forwards_closed = {}, discarded_ignored = #ignored }
 
-      -- 1. Worktree first. If git refuses, nothing else was touched: panes,
-      --    window_id and the allocation all stay. The ignored-file check above
-      --    is why plain `remove` (no --force) is enough: --force is never used.
-      if exists then
-        local r = git.remove_worktree(cfg, entry.repo, entry.path)
-        if not r.ok then fail("git worktree remove failed, nothing closed, allocation kept: " .. r.stderr) end
-      end
+        -- 1. Worktree first. If git refuses, nothing else was touched: panes,
+        --    window_id and the allocation all stay. The ignored-file check above
+        --    is why plain `remove` (no --force) is enough: --force is never used.
+        if exists then
+          local r = git.remove_worktree(cfg, entry.repo, entry.path)
+          if not r.ok then fail("git worktree remove failed, nothing closed, allocation kept: " .. r.stderr) end
+        end
 
-      -- 2. Free the allocation before closing the window: if this action runs in
-      --    a pane of that window, closing it may kill the action (UNTESTED), and
-      --    the registry must already be clean by then. No yields between load and save.
-      local data = load_registry(cfg)
-      data.entries[entry.slug] = nil
-      assert(registry.save(cfg, data))
-      result.freed = { port_base = entry.port_base, db_name = entry.db_name }
-      result.note = "branch " .. entry.branch .. " was kept (git branch -d to delete it); database "
-        .. entry.db_name .. " is NOT dropped, drop it before reusing this branch name"
+        -- 2. Free the allocation before closing the window: if this action runs in
+        --    a pane of that window, closing it may kill the action (UNTESTED), and
+        --    the registry must already be clean by then.
+        data.entries[entry.slug] = nil
+        assert(registry.save(cfg, data))
+        result.freed = { port_base = entry.port_base, db_name = entry.db_name }
+        result.note = "branch " .. entry.branch .. " was kept (git branch -d to delete it); database "
+          .. entry.db_name .. " is NOT dropped, drop it before reusing this branch name"
 
-      -- 3. Forwards whose target port is in the block (closing the pane does not close them).
-      local ids = {}
-      for _, f in ipairs(forwards(cfg, entry.session_id)) do
-        if in_block(entry, forward_port(f)) then ids[#ids + 1] = f.block_id end
-      end
-      if #ids > 0 then
-        local cmd = { resolve_rex_bin(cfg), "forward", "close", "--session", entry.session_id }
-        for _, id in ipairs(ids) do cmd[#cmd + 1] = id end
-        rex.exec(cmd) -- docs: reference/cli `rex forward close`
-        result.forwards_closed = ids
-      end
+        -- 3. Forwards whose target port is in the block (closing the pane does not close them).
+        local ids = {}
+        for _, f in ipairs(forwards(cfg, entry.session_id)) do
+          if in_block(entry, forward_port(f)) then ids[#ids + 1] = f.block_id end
+        end
+        if #ids > 0 then
+          local cmd = { resolve_rex_bin(cfg), "forward", "close", "--session", entry.session_id }
+          for _, id in ipairs(ids) do cmd[#cmd + 1] = id end
+          rex.exec(cmd) -- docs: reference/cli `rex forward close`
+          result.forwards_closed = ids
+        end
 
-      -- 4. Panes last. docs: reference/lua rex.session.close_window (observed to close every block)
-      if entry.window_id then
-        local _, err = rex.session.close_window{ session_id = entry.session_id, window_id = entry.window_id }
-        result.closed = err == nil
-        result.close_error = err -- already-closed windows/sessions land here; not fatal
-      end
-      return result
+        -- 4. Panes last. docs: reference/lua rex.session.close_window (observed to close every block)
+        if entry.window_id then
+          local _, err = rex.session.close_window{ session_id = entry.session_id, window_id = entry.window_id }
+          result.closed = err == nil
+          result.close_error = err -- already-closed windows/sessions land here; not fatal
+        end
+        return result
+      end)
     end,
   }
 end
