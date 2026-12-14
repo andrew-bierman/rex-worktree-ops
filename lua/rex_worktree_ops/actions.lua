@@ -193,31 +193,15 @@ function M.new(cfg)
         local slug = registry.unique_slug(data, names.slug(branch))
         local index, port_base = registry.allocate(cfg, data, busy)
         if not index then fail(port_base) end
-        data.last_reservation = (data.last_reservation or 0) + 1
-        local reserved = {
+        local entry = {
           slug = slug, repo = repo, path = worktree_path(cfg, repo, slug), branch = branch,
           base = base, index = index, port_base = port_base, port_count = cfg.port_block_size,
           db_name = names.db_name(slug), redis_db = index % 16, session_id = sid,
           blocks = {}, created_at = os.time(), status = "creating", pr_head_sha = pr_head_sha,
-          reservation_id = data.last_reservation,
         }
-        data.entries[slug] = reserved
+        data.entries[slug] = entry
         assert(registry.save(cfg, data))
-        return reserved
-      end)
-      local slug, index, port_base = entry.slug, entry.index, entry.port_base
-      local warnings = {}
-      local ew = config.ephemeral_warning(cfg)
-      if ew then warnings[#warnings + 1] = ew end
-      if index >= 16 then
-        warnings[#warnings + 1] = ("block index %d: REDIS_DB (index mod 16) = %d is shared with worktree %d;"
-          .. " isolation there relies on REDIS_PREFIX alone"):format(index, index % 16, index - 16)
-      end
-      local ok, result = pcall(registry.with_lock, cfg, function()
-        local data = load_registry(cfg)
-        if not registry.same_entry(data.entries[slug], entry) then
-          fail("creation reservation for " .. slug .. " changed; inspect worktree_ports")
-        end
+        local recovery = "; inspect " .. slug .. " with worktree_ports before retrying creation"
         local function release()
           data.entries[slug] = nil
           assert(registry.save(cfg, data))
@@ -233,35 +217,40 @@ function M.new(cfg)
           layout = panes.layout(cfg, entry), focus = args.focus,
         }
         if not w then
-          if git.remove_worktree(cfg, repo, entry.path).ok then release() end
-          fail("could not open the window: " .. tostring(err))
+          local removed = git.remove_worktree(cfg, repo, entry.path).ok
+          if removed then release() end
+          fail("could not open the window: " .. tostring(err) .. (removed and "" or recovery))
         end
         -- Store an exact window ID on the creating entry so teardown can
         -- recover it if the response contains invalid block IDs.
-        if is_string(w.window_id) then entry.window_id = w.window_id end
+        if type(w) == "table" and is_string(w.window_id) then entry.window_id = w.window_id end
         local blocks, why = block_roles(w)
         if not blocks then
-          data.entries[slug] = entry
           assert(registry.save(cfg, data))
-          fail("invalid Rex window response: " .. why)
+          fail("invalid Rex window response: " .. why .. recovery)
         end
-        entry.blocks, entry.status, entry.reservation_id = blocks, "ready", nil
-        data.entries[slug] = entry
+        entry.blocks, entry.status = blocks, "ready"
         local saved, save_err = registry.save(cfg, data)
         if not saved then
           rex.session.close_window{ session_id = sid, window_id = w.window_id }
-          fail("cannot publish the new worktree: " .. tostring(save_err))
+          fail("cannot publish the new worktree: " .. tostring(save_err) .. recovery)
         end
         return entry
-      end, 6)
-      if not ok then
-        fail(tostring(result) .. "; inspect " .. slug .. " with worktree_ports before retrying creation")
+      end)
+
+      local warnings = {}
+      local ew = config.ephemeral_warning(cfg)
+      if ew then warnings[#warnings + 1] = ew end
+      local index = entry.index
+      if index >= 16 then
+        warnings[#warnings + 1] = ("block index %d: REDIS_DB (index mod 16) = %d is shared with worktree %d;"
+          .. " isolation there relies on REDIS_PREFIX alone"):format(index, index % 16, index - 16)
       end
 
       return {
-        slug = slug, path = entry.path, branch = branch, port_base = port_base,
-        port_range_end = port_base + entry.port_count - 1, db_name = entry.db_name,
-        window_id = result.window_id, blocks = result.blocks, warnings = warnings,
+        slug = entry.slug, path = entry.path, branch = branch, port_base = entry.port_base,
+        port_range_end = entry.port_base + entry.port_count - 1, db_name = entry.db_name,
+        window_id = entry.window_id, blocks = entry.blocks, warnings = warnings,
       }
     end,
   }

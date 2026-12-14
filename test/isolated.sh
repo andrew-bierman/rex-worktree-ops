@@ -107,6 +107,13 @@ assert_fails() {
     return 1
   fi
 }
+assert_open_rejected() {
+  local expected=$1 answer=$2
+  shift 2
+  cp "$registry" "$base/registry-invalid"
+  assert_fails "$expected" run_action "$answer" worktree_open "$@"
+  cmp "$base/registry-invalid" "$registry"
+}
 stable_fields() {
   jq -S '.entries | map_values(del(.session_id, .window_id, .blocks))' "$registry"
 }
@@ -115,18 +122,25 @@ git_snapshot() {
   git -C "$entry" rev-parse HEAD
   git -C "$entry" symbolic-ref HEAD
   git --no-optional-locks -C "$entry" status --porcelain --ignored
-  sha256sum "$entry/dirty.txt" "$entry/ignored.txt"
+  sha256sum "$entry/fixture.txt" "$entry/dirty.txt" "$entry/ignored.txt"
 }
 
 rex config check "$rxw_init" | grep -Fx 'actions: 5' >/dev/null
 
 if [[ $REX_TEST_PHASE == prepare ]]; then
-  created=$(run_action unused worktree_new branch=fixture focus=false)
-  jq -e --arg entry "$entry" '.slug == "fixture" and .path == $entry and (.blocks | length == 3)' \
+  mkdir -p "$registry.lock"
+  assert_fails 'registry is busy' run_action single-block worktree_new branch=fixture focus=false
+  test ! -e "$registry"
+  test ! -e "$entry"
+  rmdir "$registry.lock"
+  created=$(run_action single-block worktree_new branch=fixture focus=false)
+  jq -e --arg entry "$entry" '.slug == "fixture" and .path == $entry and .port_base == 20000 and (.blocks | length == 3)' \
     <<< "$created" >/dev/null
+  echo 'PASS busy creation left its only port block available for a successful retry'
   run_action unused worktree_new branch=adjacent focus=false >/dev/null
   for role in agent dev tests; do has_block "$origin" "$(jq -er --arg role "$role" '.blocks[$role]' <<< "$created")"; done
   git -C "$entry" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm local --allow-empty
+  printf 'tracked edit before restart\n' >> "$entry/fixture.txt"
   printf 'untracked before restart\n' > "$entry/dirty.txt"
   printf 'ignored before restart\n' > "$entry/ignored.txt"
   git_snapshot > "$base/git-before"
@@ -171,7 +185,7 @@ for role in agent dev tests; do
   rex block ls -s "$origin" --json | jq -e --arg id "$id" --arg label "wt.fixture.$role" \
     '.blocks | any(.block_id == $id and .label == $label)' >/dev/null
 done
-echo 'PASS installed headless reopen preserved the checkout, local commit, files and allocation across restart'
+echo 'PASS installed headless reopen preserved the checkout, local commit, tracked edit, other files and allocation across restart'
 
 assert_live_result() {
   jq -e --arg sid "$origin" --arg win "$window" \
@@ -185,21 +199,34 @@ jq -e '.worktrees[0].live | [.agent, .dev, .tests] | all(.status != "unavailable
   <<< "$(run_action unused worktree_ports slug=fixture interactive=false)" >/dev/null
 echo 'PASS same-session and configured cross-session replay and pane-aware ports used the replacement IDs'
 
-assert_fails 'no registered worktree' run_action unused worktree_open slug=Fixture
+assert_open_rejected 'no registered worktree' unused slug=Fixture
+cp "$registry" "$base/registry-check"
 for field in window_id path repo branch; do
-  cp "$registry" "$base/registry-check"
   if [[ $field == window_id ]]; then
     jq 'del(.entries.fixture.window_id)' "$base/registry-check" > "$registry"
-    assert_fails 'incomplete registration' run_action unused worktree_open slug=fixture
+    assert_open_rejected 'incomplete registration' unused slug=fixture
   else
     jq --arg field "$field" '.entries.fixture[$field] = "/missing/fixture"' "$base/registry-check" > "$registry"
-    assert_fails 'inspect the registered checkout' run_action unused worktree_open slug=fixture
+    assert_open_rejected 'inspect the registered checkout' unused slug=fixture
   fi
-  mv "$base/registry-check" "$registry"
 done
-assert_fails 'retryable: cannot confirm' run_action inventory-error worktree_open slug=fixture
+ln -s "$base/managed" "$base/managed-alias"
+jq --arg path "$base/managed-alias/fixture" '.entries.fixture.path = $path' "$base/registry-check" > "$registry"
+assert_live_result "$(run_action unused worktree_open slug=fixture)"
+mv "$base/registry-check" "$registry"
+assert_open_rejected 'retryable: cannot confirm' inventory-error slug=fixture
 
 rex window close -s "$origin" "$window" >/dev/null
+moved="$base/managed/moved-fixture"
+git -C "$repo" worktree move "$entry" "$moved"
+ln -s "$moved" "$entry"
+# An inventory error would mask any rejection after the first Rex lookup.
+assert_open_rejected 'the registered checkout is a symlink' inventory-error slug=fixture
+test ! -e "$registry.reopen.fixture.json"
+rm -- "$entry"
+git -C "$repo" worktree move "$moved" "$entry"
+echo 'PASS invalid opens preserved the full registry, and only parent-directory symlinks were accepted'
+
 cp "$registry" "$base/before-retries"
 assert_fails 'replacement closed' run_action malformed-window worktree_open slug=fixture
 cmp "$base/before-retries" "$registry"
@@ -231,6 +258,7 @@ jq -e --arg sid "$origin" '.status == "opened" and .session_id == $sid' <<< "$re
 test "$(jq -er '.entries.fixture.window_id' "$registry")" = "$window"
 echo 'PASS manual close, uncertainty, compensation and concurrent reopen/teardown protected the registry'
 
+git -C "$entry" restore -- fixture.txt
 cp "$registry" "$base/before-teardown"
 assert_fails 'changed or untracked' run_action unused worktree_teardown slug=fixture yes=true
 rm "$entry/dirty.txt"

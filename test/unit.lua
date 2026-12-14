@@ -97,6 +97,10 @@ test("registered checkout requires a linked root, matching repo and branch", fun
   local prefix, branch, common = "", "feature", "/fixture/repo/.git"
   local previous = rex
   rex = { exec = function(argv)
+    if argv[1] == "test" then
+      assert(argv[2] == "-L" and argv[3] == entry.path)
+      return { ok = false, code = 1 }
+    end
     local result = { ok = true }
     if argv[4] == "worktree" then
       result.stdout = "worktree /fixture/repo\0branch refs/heads/main\0\0"

@@ -15,8 +15,8 @@ environment. Existing Rex tools only choose or create worktrees.
   variables must read them from a shell (`sh -c 'exec x --port "$PORT"'`).
 - **Registry writers share an atomic lock directory** beside `registry.json` in
   `~/.local/share/rex-worktree-ops/`. They check the temporary file write and
-  close before publishing by rename. Create reserves a block before Git and
-  rechecks its reservation before creating or publishing resources. Teardown
+  close before publishing by rename. Create holds the lock from reservation
+  through publication or rollback. Teardown
   acquires the lock after confirmation and rechecks the selected entry.
 - **Reopen checks exact IDs on the selected Rex server.** A valid session list
   or window view establishes absence. Before creating the replacement, reopen
@@ -65,8 +65,6 @@ environment. Existing Rex tools only choose or create worktrees.
 
 `status` is `creating` between reservation and window creation. Such an entry
 can survive an interruption and is available for teardown after inspection.
-`last_reservation` and `reservation_id` are additive version-1 fields that let
-create distinguish its entry from a later reservation for the same slug.
 `registry.json.reopen.<slug>.json` records a reopen in progress. See the
 [recovery procedure](../README.md#pending-reopen-recovery) and
 [implementation notes](solutions/design-patterns/rex-worktree-reopen.md).

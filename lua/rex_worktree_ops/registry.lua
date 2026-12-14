@@ -25,7 +25,7 @@ local function exec(argv)
   return r and r.ok, err or (r and r.stderr) or "command failed"
 end
 
-function M.with_lock(cfg, run, retries)
+function M.with_lock(cfg, run)
   local ready, err = exec({ "mkdir", "-p", cfg.data_dir })
   if not ready then error("cannot prepare registry directory: " .. err, 0) end
   local path = cfg.registry_path .. ".lock"
@@ -39,23 +39,18 @@ function M.with_lock(cfg, run, retries)
     if exec({ "test", "-d", path }) then return false end
     error("cannot acquire registry lock " .. path .. ": " .. lock_err, 0)
   end
-  for attempt = 0, retries or 0 do
-    if acquire() then
-      local ok, result = pcall(run)
-      local release_ok, released, release_err = pcall(exec, { "rmdir", path })
-      if not release_ok or not released then
-        local detail = release_ok and release_err or released
-        error("cannot release registry lock " .. path .. ": " .. tostring(detail)
-          .. (ok and "" or " (action error: " .. tostring(result) .. ")"), 0)
-      end
-      if not ok then error(result, 0) end
-      return result
-    end
-    if attempt == (retries or 0) then
-      error("registry is busy; retry after the active action finishes (lock: " .. path .. ")", 0)
-    end
-    exec({ "sleep", "0.1" })
+  if not acquire() then
+    error("registry is busy; retry after the active action finishes (lock: " .. path .. ")", 0)
   end
+  local ok, result = pcall(run)
+  local release_ok, released, release_err = pcall(exec, { "rmdir", path })
+  if not release_ok or not released then
+    local detail = release_ok and release_err or released
+    error("cannot release registry lock " .. path .. ": " .. tostring(detail)
+      .. (ok and "" or " (action error: " .. tostring(result) .. ")"), 0)
+  end
+  if not ok then error(result, 0) end
+  return result
 end
 
 function M.load(cfg)
@@ -112,7 +107,7 @@ function M.clear_pending(cfg, slug)
 end
 
 -- Registry entries are JSON objects. Compare an entry to the one the action
--- selected before a prompt or a released guard.
+-- selected before a prompt or a yielding operation.
 function M.same_entry(a, b)
   if type(a) ~= "table" or type(b) ~= "table" then return a == b end
   for key, value in pairs(a) do

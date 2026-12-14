@@ -19,7 +19,19 @@ rex.ui.pick = function(spec)
   return "yes"
 end
 
-if answer == "inventory-error" then
+if answer == "single-block" then
+  local exec = rex.exec
+  local acquired = false
+  rex.exec = function(argv, ...)
+    if argv[1] ~= "mkdir" or argv[2] ~= fixture .. "/registry/registry.json.lock" then
+      return exec(argv, ...)
+    end
+    assert(not acquired, "creation attempted to reacquire the registry lock")
+    local result, err = exec(argv, ...)
+    acquired = result and result.ok
+    return result, err
+  end
+elseif answer == "inventory-error" then
   local call = rex.call
   rex.call = function(method, ...)
     if method == "session.list" then return nil, "fixture inventory unavailable" end
@@ -44,6 +56,7 @@ wt.setup{
   repos = { fixture .. "/repo" },
   base_ref = "main",
   data_dir = fixture .. "/registry",
+  max_worktrees = answer == "single-block" and 1 or nil,
   worktree_root = fixture .. "/managed",
   env = { FIXTURE_ENV = "{slug}-{port_base}" },
   commands = {

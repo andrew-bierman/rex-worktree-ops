@@ -25,6 +25,14 @@ end
 
 -- Validate a registered linked checkout without touching its index or files.
 function M.validate_registered(cfg, entry)
+  local leaf = entry.path:gsub("/+$", "")
+  local link, err = rex.exec({ "test", "-L", leaf }, { timeout = cfg.git_timeout })
+  if not link or (not link.ok and link.code ~= 1) then
+    local detail = err or (link and link.stderr) or "test did not run"
+    return nil, "cannot inspect the registered checkout path: " .. detail
+  end
+  if link.ok then return nil, "the registered checkout is a symlink" end
+
   local top = git(cfg, entry.path, { "rev-parse", "--show-prefix", "--show-toplevel" })
   if not top.ok then return nil, "cannot access the registered checkout: " .. top.stderr end
   local root = top.stdout:match("^\n(/.+)$")

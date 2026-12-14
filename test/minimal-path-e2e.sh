@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Isolated real-Rex E2E test for rex-worktree-ops under minimal launchd PATH=/usr/bin:/bin.
-# Verifies all 4 actions (worktree_new, worktree_ports, worktree_preview, worktree_teardown),
+# Checks all five registrations and exercises worktree_new, worktree_ports,
+# worktree_preview, and worktree_teardown. Also covers
 # pane foreground.cwd repo detection, ~/.local/bin/rex resolution, and macOS lsof port scanning.
 set -euo pipefail
 
@@ -50,8 +51,8 @@ dofile("$ROOT/init.lua").setup{
 }
 EOF
 
-if out=$(rex config check "$INIT" 2>&1) && echo "$out" | grep -qx 'actions: 4'; then
-  ok "rex config check registers 4 actions"
+if out=$(rex config check "$INIT" 2>&1) && echo "$out" | grep -qx 'actions: 5'; then
+  ok "rex config check registers 5 actions"
 else
   bad "rex config check" "$out"
 fi
