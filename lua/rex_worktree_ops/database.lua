@@ -30,7 +30,13 @@ local function run_hook(cfg, entry, owner, phase, argv, receipt)
   local prefix = "database " .. phase .. " hook "
   if not ok or not result then return nil, prefix .. "could not run" end
   if result.timed_out then return nil, prefix .. "timed out" end
-  if not result.ok then return nil, prefix .. "failed" end
+  if not result.ok then
+    -- Transport failures and signal-derived statuses leave the operation
+    -- uncertain. An ordinary exit lets the caller release the retry claim.
+    local exited = not result.cancelled and type(result.code) == "number"
+      and result.code > 0 and result.code <= 128
+    return nil, prefix .. "failed", exited
+  end
   return result
 end
 
@@ -62,8 +68,8 @@ function M.teardown(cfg, entry, owner, receipt)
   if not nonempty_env_string(receipt) then return nil, "database teardown requires a valid receipt" end
   local hooks = config.database_hooks_for(cfg, entry.repo)
   if not hooks or not hooks.teardown then return nil, "database teardown hook is not configured" end
-  local result, err = run_hook(cfg, entry, owner, "teardown", hooks.teardown, receipt)
-  if not result then return nil, err end
+  local result, err, exited = run_hook(cfg, entry, owner, "teardown", hooks.teardown, receipt)
+  if not result then return nil, err, exited end
   return true
 end
 

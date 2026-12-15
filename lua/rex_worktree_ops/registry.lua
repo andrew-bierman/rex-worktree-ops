@@ -4,12 +4,27 @@
 -- (no rex.exec in between) so two actions cannot interleave; see DESIGN.md.
 local M = {}
 
-local function read_file(path)
-  local f = io.open(path, "rb")
-  if not f then return nil end
-  local s = f:read("*a")
-  f:close()
-  return s
+local function missing(err, code)
+  -- Rex supplies a generic io.open status and no numeric os.rename errno.
+  return code == 2 or (type(err) == "string"
+    and err:match(": no such file or directory$") ~= nil)
+end
+
+function M.path_absent(path)
+  -- A same-path rename is a no-op for an existing directory entry and sees
+  -- dangling symlinks. Errors other than ENOENT do not establish absence.
+  local ok, err, code = os.rename(path, path)
+  return not ok and missing(err, code)
+end
+
+function M.new_id()
+  local f, err = io.open("/dev/urandom", "rb")
+  if not f then return nil, err end
+  local bytes = f:read(16)
+  local closed, close_err = f:close()
+  if not closed then return nil, close_err end
+  if not bytes or #bytes ~= 16 then return nil, "cannot generate a registration or operation ID" end
+  return (bytes:gsub(".", function(byte) return ("%02x"):format(byte:byte()) end))
 end
 
 -- Creates the data dir. Call before load/save, never between them (it yields).
@@ -21,15 +36,36 @@ function M.ensure_dir(cfg)
 end
 
 function M.load(cfg)
-  local text = read_file(cfg.registry_path)
-  if not text or text == "" then return { version = 1, entries = {} } end
-  -- docs: reference/lua rex.json.decode
-  local data, err = rex.json.decode(text)
-  if type(data) ~= "table" then
-    return nil, "registry unreadable (" .. cfg.registry_path .. "): " .. tostring(err)
+  local path = cfg.registry_path
+  local prefix = "registry unreadable (" .. path .. "): "
+  local f, open_err, code = io.open(path, "rb")
+  if not f then
+    if missing(open_err, code) and M.path_absent(path) then return { version = 1, entries = {} } end
+    return nil, prefix .. tostring(open_err)
   end
-  data.entries = data.entries or {}
+  local text, read_err = f:read("*a")
+  local closed, close_err = f:close()
+  if not text or not closed then return nil, prefix .. tostring(read_err or close_err) end
+  -- docs: reference/lua rex.json.decode
+  local ok, data = pcall(rex.json.decode, text)
+  if not ok or type(data) ~= "table" or data.version ~= 1 or type(data.entries) ~= "table" then
+    return nil, prefix .. "expected a version 1 registry"
+  end
+  for slug, entry in pairs(data.entries) do
+    if type(slug) ~= "string" or type(entry) ~= "table" or entry.slug ~= slug then
+      return nil, prefix .. "invalid registration entry"
+    end
+  end
   return data
+end
+
+function M.write_file(path, text)
+  local f, err = io.open(path, "wb")
+  if not f then return nil, err end
+  local written, write_err = f:write(text)
+  local closed, close_err = f:close()
+  if not written or not closed then return nil, write_err or close_err end
+  return true
 end
 
 function M.save(cfg, data)
@@ -37,13 +73,59 @@ function M.save(cfg, data)
   -- docs: reference/lua rex.json.encode
   local text, err = rex.json.encode(data, { indent = true })
   if not text then return nil, err end
-  local f, ferr = io.open(tmp, "wb")
-  if not f then return nil, ferr end
-  f:write(text, "\n")
-  f:close()
-  local ok, rerr = os.rename(tmp, cfg.registry_path)
-  if not ok then return nil, rerr end
+  local ok, write_err = M.write_file(tmp, text .. "\n")
+  if not ok then return nil, write_err end
+  local renamed, rename_err = os.rename(tmp, cfg.registry_path)
+  if not renamed then return nil, rename_err end
   return true
+end
+
+function M.same(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+  for k, v in pairs(a) do
+    if not M.same(v, b[k]) then return false end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then return false end
+  end
+  return true
+end
+
+-- Compare the selected snapshot, including legacy fields, after a prompt.
+-- Once claimed, a new registration and a retried operation have distinct IDs.
+function M.claim(cfg, selected, legacy_id, token)
+  local data, err = M.load(cfg)
+  if not data then return nil, err end
+  local current = data.entries[selected.slug]
+  if not M.same(current, selected) then return nil, "selected registration changed" end
+  if current.operation_token then return nil, "another operation holds this registration" end
+  current.registration_id = current.registration_id or legacy_id
+  current.operation_token = token
+  local saved, save_err = M.save(cfg, data)
+  if not saved then return nil, save_err end
+  return current
+end
+
+function M.owned(cfg, entry)
+  local data, err = M.load(cfg)
+  if not data then return nil, err end
+  local current = data.entries[entry.slug]
+  if not entry.registration_id or not entry.operation_token or not current
+    or current.registration_id ~= entry.registration_id or current.operation_token ~= entry.operation_token then
+    return nil, "registration or operation changed"
+  end
+  if not M.same(current, entry) then return nil, "claimed registration changed" end
+  return data, current
+end
+
+-- No yields between checking the claim and saving a new snapshot.
+function M.update(cfg, entry, change)
+  local data, current = M.owned(cfg, entry)
+  if not data then return nil, current end
+  data.entries[entry.slug] = change(current)
+  local saved, err = M.save(cfg, data)
+  if not saved then return nil, err end
+  return current
 end
 
 function M.parse_ss_ports(stdout)
@@ -103,9 +185,9 @@ end
 function M.reap_stale(data, now, max_age)
   local reaped = {}
   for slug, e in pairs(data.entries) do
-    if e.status == "creating" and now - (e.created_at or 0) > max_age then
-      local f = io.open((e.path or "") .. "/.git", "r")
-      if f then f:close() else reaped[#reaped + 1] = slug end
+    if e.status == "creating" and not e.operation_token and not e.database_setup
+      and now - (e.created_at or 0) > max_age and type(e.path) == "string" and M.path_absent(e.path) then
+      reaped[#reaped + 1] = slug
     end
   end
   for _, slug in ipairs(reaped) do data.entries[slug] = nil end

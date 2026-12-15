@@ -282,5 +282,512 @@ test("database hook errors never expose output, arguments or receipts", function
   assert(calls == 0)
 end)
 
+
+local actions = require("rex_worktree_ops.actions")
+
+local function copy_tree(value)
+  if type(value) ~= "table" then return value end
+  local copy = {}
+  for k, v in pairs(value) do copy[k] = copy_tree(v) end
+  return copy
+end
+
+local function expect_error(pattern, run)
+  local ok, err = pcall(run)
+  assert(not ok and tostring(err):find(pattern, 1, true), tostring(err))
+  return err
+end
+
+-- Fake effects around the real actions, Git argv wrappers and registry writes.
+-- Reads produce new snapshots, just as decoding the on-disk JSON would.
+local function lifecycle(run)
+  local original_rex, original_open, original_rename = rex, io.open, os.rename
+  local repo = "/canonical repo"
+  local path = repo .. "-worktrees/topic"
+  local cfg = config.resolve({
+    data_dir = "/registry", repos = { "/linked repo" }, rex_bin = "/rex",
+    env = { DB_NAME = "override" },
+    database_hooks = { [repo] = { setup = { "/setup", "" }, teardown = { "/teardown", "" } } },
+  })
+  local admin = repo .. "/.git/worktrees/topic"
+  local marker = admin .. "/rex-worktree-ops-registration"
+  local f = {
+    cfg = cfg, repo = repo, path = path, marker = marker, events = {}, files = {},
+    json = {}, code = 0, receipt = "fixture receipt", db_owner = nil,
+  }
+  local function success(stdout) return { ok = true, code = 0, stdout = stdout or "", stderr = "" } end
+  local function event(name) f.events[#f.events + 1] = name end
+  local function encode(value)
+    f.code = f.code + 1
+    local key = tostring(f.code)
+    f.json[key] = copy_tree(value)
+    return key
+  end
+  local function decode(key)
+    return copy_tree(f.json[key:match("^%s*(.-)%s*$")])
+  end
+  function f.data() return assert(registry.load(cfg)) end
+  function f.entry() return f.data().entries.topic end
+  function f.save(data) assert(registry.save(cfg, data)) end
+  function f.edit(edit)
+    local data = f.data()
+    edit(data.entries, data.entries.topic)
+    f.save(data)
+  end
+  function f.create()
+    return actions.new(cfg).run({ session_id = "session" }, { branch = "topic", base = "main" })
+  end
+  function f.remove(args)
+    args = args or { yes = true }
+    args.slug = "topic"
+    return actions.teardown(cfg).run({}, args)
+  end
+  function f.neighbor()
+    f.edit(function(entries)
+      entries.adjacent = { slug = "adjacent", index = 1, port_base = 20010, db_name = "wt_adjacent" }
+    end)
+  end
+  function f.restore_claim()
+    f.edit(function(_, entry) entry.operation_token = nil end)
+  end
+  function f.disappear()
+    f.files[path], f.files[path .. "/.git"], f.files[marker] = nil, nil, nil
+    f.listed = false
+  end
+
+  io.open = function(name, mode)
+    if name == "/dev/urandom" then return original_open(name, mode) end
+    if name == f.unreadable then return nil, "open " .. name .. ": permission denied", 1 end
+    if mode == "wb" then
+      local saved
+      return {
+        write = function(_, value)
+          if name == cfg.registry_path .. ".tmp" then
+            local next_data = decode(value)
+            local phase = next_data and next_data.entries.topic and next_data.entries.topic.phase
+            if f.fail_write and f.fail_write(phase) then return nil, "injected write error" end
+          end
+          saved = value
+          return true
+        end,
+        close = function()
+          if name == cfg.registry_path .. ".tmp" then
+            local next_data = saved and decode(saved)
+            local phase = next_data and next_data.entries.topic and next_data.entries.topic.phase
+            if f.fail_close and f.fail_close(phase) then return nil, "injected close error" end
+          end
+          f.files[name] = saved
+          return true
+        end,
+      }
+    end
+    if f.files[name] == nil then return nil, "open " .. name .. ": no such file or directory", 1 end
+    return {
+      read = function() return f.files[name] end,
+      close = function() return true end,
+    }
+  end
+  os.rename = function(old, new)
+    if f.files[old] == nil then return nil, "rename " .. old .. " " .. new .. ": no such file or directory" end
+    if old ~= new then f.files[new], f.files[old] = f.files[old], nil end
+    return true
+  end
+  rex = {
+    json = { encode = encode, decode = decode },
+    ui = { pick = function(spec)
+      assert(f.pick, "unexpected confirmation")
+      return f.pick(spec)
+    end },
+    layout = {
+      block = function(spec) return spec end,
+      horizontal = function(_, left, right) return { left, right } end,
+      vertical = function(_, top, bottom) return { top, bottom } end,
+    },
+    session = {
+      new_window = function(spec)
+        event("panes")
+        local entry = f.entry()
+        assert(entry.operation_token and entry.phase == "panes_pending")
+        if entry.database_status == "created" then
+          assert(entry.database_receipt == f.receipt)
+          local pane_args = spec.layout[1].options.command
+          assert(table.concat(pane_args, " "):find("DB_NAME=" .. entry.db_name, 1, true))
+        end
+        if f.pane_call then return f.pane_call() end
+        return { window_id = "window", block_ids = { "agent", "dev", "tests" } }
+      end,
+      close_window = function(spec)
+        event("close window")
+        assert(spec.window_id == "window" and not f.entry())
+        return true
+      end,
+    },
+    exec = function(argv, opts)
+      if argv[1] == "mkdir" or argv[1] == "ss" then return success() end
+      if argv[1] == "pwd" then
+        assert(opts.cwd == repo .. "-worktrees")
+        return success(opts.cwd .. "\n")
+      end
+      if argv[1] == "/setup" then
+        event("setup")
+        local entry = f.entry()
+        assert(entry.operation_token and entry.phase == "setup_pending")
+        assert(f.files[marker] == entry.registration_id .. "\n")
+        assert(opts.env.WORKTREE_DB_OWNER == entry.registration_id)
+        assert(opts.env.WORKTREE_REPO == repo and opts.env.DB_NAME == entry.db_name)
+        assert(opts.env.WORKTREE_PATH == path and argv[2] == "")
+        if f.setup_call then return f.setup_call(opts) end
+        f.db_owner = entry.registration_id
+        return success(encode({ status = "created", receipt = f.receipt }))
+      end
+      if argv[1] == "/teardown" then
+        event("teardown")
+        local entry = f.entry()
+        assert(entry.operation_token and entry.phase == "git_removed" and not f.files[path])
+        assert(opts.env.WORKTREE_DB_RECEIPT == f.receipt and opts.env.WORKTREE_DB_OWNER == entry.registration_id)
+        assert(opts.env.WORKTREE_REPO == repo and opts.env.DB_NAME == entry.db_name)
+        assert(opts.env.WORKTREE_PATH == path and argv[2] == "")
+        if f.down_call then return f.down_call(opts) end
+        -- Owner mismatch must leave the replacement intact. Verified absence
+        -- of the original target is success for a replay after an interruption.
+        if f.db_owner and f.db_owner ~= opts.env.WORKTREE_DB_OWNER then
+          return { ok = false, code = 1, stderr = "fixture receipt should stay private" }
+        end
+        f.db_owner = nil
+        return success()
+      end
+      if argv[1] == "/rex" then
+        if argv[3] == "ls" then
+          event("list forwards")
+          local entry = f.entry()
+          assert(entry.operation_token and entry.phase == "database_finished")
+          return success(encode({ forwards = {
+            { block_id = "mine", connect = "localhost:20000" },
+            { block_id = "neighbor", connect = "localhost:20010" },
+          } }))
+        end
+        event("close forwards")
+        assert(argv[3] == "close" and argv[6] == "mine" and argv[7] == nil and not f.entry())
+        return success()
+      end
+      assert(argv[1] == "git" and argv[2] == "-C")
+      local dir, cmd, sub = argv[3], argv[4], argv[5]
+      if cmd == "rev-parse" and sub == "--path-format=absolute" then
+        local common = (f.repo_changed and dir ~= "/linked repo") and "/different" or repo
+        if argv[6] == "--git-dir" then
+          assert(dir == path)
+          return success(admin .. "\n" .. common .. "/.git\n" .. path .. "\n")
+        end
+        assert(dir == repo or dir == path or dir == "/linked repo")
+        return success(common .. "/.git\n")
+      end
+      if cmd == "rev-parse" then return { ok = false, code = 1 } end
+      if cmd == "status" then
+        if f.on_status then f.on_status() end
+        return success(f.dirty and "?? unexpected" or "")
+      end
+      if cmd == "rev-list" then return success(f.unpushed and "1" or "0") end
+      if cmd == "ls-files" then return success(f.ignored and "keep.me\n" or "") end
+      assert(cmd == "worktree", cmd)
+      if sub == "add" then
+        event("git add")
+        assert(f.entry().phase == "git_add")
+        if f.add_call then return f.add_call() end
+        f.files[path], f.files[path .. "/.git"], f.listed = "directory", "gitfile", true
+        return success()
+      end
+      if sub == "remove" then
+        event("git remove")
+        assert(f.entry().operation_token and argv[6] == path and #argv == 6)
+        if f.remove_call then return f.remove_call() end
+        f.disappear()
+        return success()
+      end
+      assert(sub == "list" and argv[7] == "-z")
+      return success("worktree " .. repo .. "\0\0" .. (f.listed and ("worktree " .. path .. "\0\0") or ""))
+    end,
+  }
+  local ok, err = xpcall(function() run(f) end, debug.traceback)
+  rex, io.open, os.rename = original_rex, original_open, original_rename
+  if not ok then error(err, 0) end
+end
+
+test("owned lifecycle persists setup before panes and Git removal before database cleanup", function()
+  lifecycle(function(f)
+    f.neighbor()
+    local result = f.create()
+    local saved = f.entry()
+    assert(saved.repo == f.repo and saved.path == f.path and saved.db_name == result.db_name)
+    assert(result.database_disposition == "owned" and not saved.operation_token)
+    assert(table.concat(f.events, ",") == "git add,setup,panes")
+    f.pick = function(spec)
+      assert(spec.items[2].title:find("drop owned database wt_topic", 1, true))
+      return "yes"
+    end
+    local removed = f.remove({})
+    assert(removed.database_disposition == "dropped" and removed.closed and removed.forwards_closed[1] == "mine")
+    assert(removed.freed.port_base == 20000 and removed.freed.db_name == saved.db_name)
+    assert(not f.db_owner and not f.entry() and f.data().entries.adjacent.port_base == 20010)
+    assert(table.concat(f.events, ",") ==
+      "git add,setup,panes,git remove,teardown,list forwards,close forwards,close window")
+  end)
+end)
+
+test("unowned, legacy and setup-only databases are retained", function()
+  for _, kind in ipairs({ "unowned", "legacy", "setup only", "default" }) do
+    lifecycle(function(f)
+      local hooks = f.cfg.database_hooks[f.repo]
+      if kind == "legacy" or kind == "default" then hooks.setup = nil end
+      if kind == "default" then f.cfg.database_hooks = {} end
+      if kind == "setup only" then hooks.teardown = nil end
+      if kind == "unowned" then
+        f.setup_call = function()
+          return { ok = true, stdout = rex.json.encode({ status = "unowned" }) }
+        end
+      end
+      f.create()
+      if kind == "legacy" then
+        f.edit(function(_, entry) entry.phase, entry.registration_id = nil, nil end)
+      end
+      f.db_owner = f.db_owner or "pre-existing"
+      local owner = f.db_owner
+      f.pick = function(spec)
+        assert(spec.items[2].title:find("release database allocation wt_topic", 1, true))
+        return "yes"
+      end
+      assert(f.remove({}).database_disposition == "retained")
+      assert(f.db_owner == owner and not f.entry())
+    end)
+  end
+end)
+
+test("teardown safeguards run before confirmation and after claiming", function()
+  for _, case in ipairs({ { "dirty", "changed or untracked" }, { "unpushed", "unpushed work" },
+    { "ignored", "gitignored path" } }) do
+    lifecycle(function(f)
+      f.create()
+      f[case[1]] = true
+      expect_error(case[2], function() f.remove({}) end)
+      f[case[1]] = false
+      f.pick = function()
+        f[case[1]] = true
+        return "yes"
+      end
+      expect_error(case[2], function() f.remove({}) end)
+      assert(f.entry() and not f.entry().operation_token and f.db_owner)
+      assert(#f.events == 3)
+    end)
+  end
+  lifecycle(function(f)
+    f.create()
+    f.pick = function() return "no" end
+    assert(f.remove({}).cancelled and #f.events == 3)
+    f.ignored = true
+    local result = f.remove({ yes = true, discard_ignored = true })
+    assert(result.discarded_ignored == 1 and result.database_disposition == "dropped")
+  end)
+  lifecycle(function(f)
+    f.create()
+    local checks = 0
+    f.on_status = function()
+      checks = checks + 1
+      f.dirty = checks == 2
+    end
+    expect_error("recheck", f.remove)
+    assert(checks == 2 and #f.events == 3)
+  end)
+end)
+
+test("configuration drift and replaced Git or registry identities fail before removal", function()
+  for _, change in ipairs({ "argv", "marker", "repo", "registration", "missing path" }) do
+    lifecycle(function(f)
+      f.create()
+      f.pick = function()
+        if change == "argv" then f.cfg.database_hooks[f.repo].teardown[2] = "changed" end
+        if change == "marker" then f.files[f.marker] = "different registration\n" end
+        if change == "repo" then f.repo_changed = true end
+        if change == "missing path" then f.disappear(); f.repo_changed = true end
+        if change == "registration" then
+          f.edit(function(_, entry) entry.registration_id = "newly registered" end)
+        end
+        return "yes"
+      end
+      expect_error(change == "registration" and "registration changed" or "recheck", function() f.remove({}) end)
+      assert(f.db_owner and #f.events == 3 and not f.entry().operation_token)
+    end)
+  end
+end)
+
+test("overlapping create and teardown cannot mutate a claimed registration", function()
+  lifecycle(function(f)
+    f.pane_call = function()
+      expect_error("operation holds", f.remove)
+      return { window_id = "window", block_ids = { "agent", "dev", "tests" } }
+    end
+    f.create()
+    f.remove_call = function()
+      expect_error("operation holds", f.remove)
+      f.disappear()
+      return { ok = true }
+    end
+    assert(f.remove().database_disposition == "dropped")
+  end)
+end)
+
+test("Git refusals and uncertain Git outcomes prevent database teardown", function()
+  for _, operation in ipairs({ "add", "remove" }) do
+    for _, interrupted in ipairs({ false, true }) do
+      lifecycle(function(f)
+        if operation == "remove" then f.create() end
+        f[operation .. "_call"] = function()
+          return { ok = false, code = 128, timed_out = interrupted, stderr = "git refused" }
+        end
+        expect_error("phase git_" .. operation, operation == "add" and f.create or f.remove)
+        local saved = f.entry()
+        if operation == "add" then
+          assert(#f.events == 1 and not f.db_owner)
+          assert((saved ~= nil) == interrupted)
+        else
+          assert(saved.phase == "ready" and f.db_owner and #f.events == 4)
+        end
+        if saved then assert((saved.operation_token ~= nil) == interrupted) end
+      end)
+    end
+  end
+end)
+
+test("backend owner mismatch and timeout retain the original receipt and allocation", function()
+  for _, interrupted in ipairs({ false, true }) do
+    lifecycle(function(f)
+      f.neighbor()
+      local new = f.create()
+      local owner = f.db_owner
+      if interrupted then
+        f.down_call = function() return { ok = false, code = 124, timed_out = true } end
+      else
+        f.db_owner = "replacement owner"
+      end
+      local err = expect_error("phase database_teardown", f.remove)
+      assert(not err:find(f.receipt, 1, true))
+      local saved = f.entry()
+      assert(saved and saved.phase == "git_removed" and saved.database_receipt == f.receipt)
+      assert(saved.port_base == new.port_base and saved.registration_id == owner)
+      assert((saved.operation_token ~= nil) == interrupted)
+      if interrupted then
+        expect_error("operation holds", f.remove)
+        f.restore_claim()
+      else
+        assert(f.db_owner == "replacement owner")
+      end
+      f.down_call, f.db_owner = nil, owner
+      f.files[f.path] = "replacement"
+      expect_error("saved worktree path exists", f.remove)
+      f.files[f.path], f.listed = nil, true
+      expect_error("Git still records a worktree", f.remove)
+      f.listed = false
+      assert(f.remove().database_disposition == "dropped")
+      assert(f.data().entries.adjacent and not f.entry())
+    end)
+  end
+end)
+
+test("setup interruption and pane failure preserve their respective ownership evidence", function()
+  lifecycle(function(f)
+    f.setup_call = function()
+      f.db_owner = f.entry().registration_id
+      return { ok = false, timed_out = true }
+    end
+    expect_error("phase setup", f.create)
+    local entry = f.entry()
+    assert(entry.phase == "setup_pending" and entry.operation_token and not entry.database_receipt)
+    assert(f.db_owner == entry.registration_id and #f.events == 2)
+    f.restore_claim()
+    expect_error("recover manually", f.remove)
+    assert(f.db_owner and #f.events == 2)
+  end)
+  lifecycle(function(f)
+    f.pane_call = function() return nil, "fixture pane failure" end
+    expect_error("phase panes", f.create)
+    assert(f.entry().database_receipt == f.receipt and not f.entry().operation_token)
+    assert(f.remove().database_disposition == "dropped")
+  end)
+end)
+
+test("stale cleanup preserves an owned receipt when panes failed and the worktree disappears", function()
+  lifecycle(function(f)
+    f.pane_call = function() return nil, "fixture pane failure" end
+    expect_error("phase panes", f.create)
+    f.disappear()
+    local data = f.data()
+    local expired = data.entries.topic.created_at + 601
+    data.entries.legacy = { slug = "legacy", path = "/missing legacy", status = "creating", created_at = 0 }
+    local reaped = registry.reap_stale(data, expired, 600)
+    assert(#reaped == 1 and reaped[1] == "legacy")
+    assert(data.entries.topic.database_receipt == f.receipt)
+  end)
+end)
+
+test("a failed save preserves the last complete snapshot and blocks the next side effect", function()
+  lifecycle(function(f)
+    f.neighbor()
+    for _, which in ipairs({ "fail_write", "fail_close" }) do
+      local previous = f.files[f.cfg.registry_path]
+      f[which] = function() return true end
+      expect_error(which == "fail_write" and "write error" or "close error", f.create)
+      assert(f.files[f.cfg.registry_path] == previous and #f.events == 0)
+      f[which] = nil
+    end
+  end)
+  for _, phase in ipairs({ "setup_pending", "panes_pending", "git_removed", "database_finished" }) do
+    lifecycle(function(f)
+      local removing = phase == "git_removed" or phase == "database_finished"
+      if removing then f.create() end
+      f.fail_write = function(next_phase) return next_phase == phase end
+      expect_error("write error", removing and f.remove or f.create)
+      assert(f.entry().operation_token and f.entry().phase ~= phase)
+      if phase == "setup_pending" then assert(#f.events == 1) end
+      if phase == "panes_pending" then assert(#f.events == 2 and f.db_owner) end
+      if phase == "git_removed" then assert(#f.events == 4 and f.db_owner) end
+      if phase == "database_finished" then
+        assert(#f.events == 5 and not f.db_owner)
+        f.fail_write = nil
+        f.restore_claim()
+        assert(f.remove().database_disposition == "dropped")
+      end
+    end)
+  end
+end)
+
+test("registry rejects existing unreadable, empty or malformed data", function()
+  lifecycle(function(f)
+    local path = f.cfg.registry_path
+    assert(f.data().version == 1)
+    for _, value in ipairs({ "", "not JSON", rex.json.encode({ version = 1, entries = false }) }) do
+      f.files[path] = value
+      local loaded, err = registry.load(f.cfg)
+      assert(not loaded and err:find("registry unreadable", 1, true))
+    end
+    f.unreadable = path
+    assert(registry.load(f.cfg) == nil)
+  end)
+end)
+
+test("stale operation tokens cannot mutate a replacement or a newer claim", function()
+  lifecycle(function(f)
+    f.neighbor()
+    f.create()
+    local old = assert(registry.claim(f.cfg, f.entry(), nil, "operation 1"))
+    for _, replace_registration in ipairs({ false, true }) do
+      f.edit(function(_, entry)
+        entry.operation_token = "operation 2"
+        if replace_registration then entry.registration_id = "replacement" end
+      end)
+      local updated, err = registry.update(f.cfg, old, function() error("stale update ran") end)
+      assert(not updated and err == "registration or operation changed")
+      assert(f.entry().operation_token == "operation 2" and f.data().entries.adjacent)
+    end
+  end)
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)
