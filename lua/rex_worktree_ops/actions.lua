@@ -1,4 +1,4 @@
--- The four worktree actions. Each factory takes the resolved config and returns
+-- Each worktree action factory takes the resolved config and returns
 -- a rex.action spec. Docs: customize/actions (spec, args, ctx), customize/ui
 -- (rex.ui.input / rex.ui.pick; prompts only work inside an action's run).
 --
@@ -47,6 +47,29 @@ end
 local function load_registry(cfg)
   local data, err = registry.load(cfg)
   return data or fail(err)
+end
+
+local function is_string(value)
+  return type(value) == "string" and value ~= ""
+end
+
+local function block_roles(window)
+  if type(window) ~= "table" or not is_string(window.window_id) then
+    return nil, "missing window ID"
+  end
+  if type(window.block_ids) ~= "table" or #window.block_ids ~= #panes.ROLES then
+    return nil, "expected three block IDs"
+  end
+  local blocks, seen = {}, {}
+  for i, role in ipairs(panes.ROLES) do
+    local id = window.block_ids[i]
+    if not is_string(id) or seen[id] then return nil, "missing or duplicate block ID" end
+    blocks[role], seen[id] = id, true
+  end
+  for i in pairs(window.block_ids) do
+    if type(i) ~= "number" or not panes.ROLES[i] then return nil, "invalid block ID array" end
+  end
+  return blocks
 end
 
 -- Entry named by args.slug, or chosen from a list. nil if cancelled.
@@ -199,126 +222,345 @@ function M.new(cfg)
         fail("no base ref: the repo has no origin/HEAD, main or master. Set base_ref in setup{} or pass base=REF.")
       end
 
-      -- 2. Reserve slug + ports + DB name. No yields between load and save, so
-      --    concurrent actions cannot take the same block (see DESIGN.md).
       local hooks = config.database_hooks_for(cfg, repo)
       local managed = hooks and hooks.setup ~= nil
       local root = worktree_root(cfg, repo, managed)
       local registration_id, token = assert(registry.new_id()), assert(registry.new_id())
-      assert(registry.ensure_dir(cfg))
       local busy = registry.listening_ports()
-      local data = load_registry(cfg)
-      registry.reap_stale(data, os.time(), cfg.stale_creating_seconds or 600)
-      local slug = registry.unique_slug(data, names.slug(branch))
-      local index, port_base = registry.allocate(cfg, data, busy)
-      if not index then fail(port_base) end
-      local warnings = {}
-      local ew = config.ephemeral_warning(cfg)
-      if ew then warnings[#warnings + 1] = ew end
-      if index >= 16 then
-        warnings[#warnings + 1] = ("block index %d: REDIS_DB (index mod 16) = %d is shared with worktree %d;"
-          .. " isolation there relies on REDIS_PREFIX alone"):format(index, index % 16, index - 16)
-      end
-      local entry = {
-        slug = slug, repo = repo, path = root .. "/" .. slug, branch = branch,
-        base = base, index = index, port_base = port_base, port_count = cfg.port_block_size,
-        db_name = names.db_name(slug), redis_db = index % 16, session_id = sid,
-        blocks = {}, created_at = os.time(), status = "creating", pr_head_sha = pr_head_sha,
-        registration_id = registration_id, operation_token = token, phase = "git_add",
-      }
-      if managed then
-        entry.database_setup = true
-        if hooks.teardown then
-          entry.teardown_argv = { unpack(hooks.teardown) }
+      return registry.with_lock(cfg, function()
+        local data = load_registry(cfg)
+        registry.reap_stale(data, os.time(), cfg.stale_creating_seconds or 600)
+        local slug = registry.unique_slug(data, names.slug(branch))
+        local index, port_base = registry.allocate(cfg, data, busy)
+        if not index then fail(port_base) end
+        local warnings = {}
+        local ew = config.ephemeral_warning(cfg)
+        if ew then warnings[#warnings + 1] = ew end
+        if index >= 16 then
+          warnings[#warnings + 1] = ("block index %d: REDIS_DB (index mod 16) = %d is shared with worktree %d;"
+            .. " isolation there relies on REDIS_PREFIX alone"):format(index, index % 16, index - 16)
         end
-      end
-      data.entries[slug] = entry
-      assert(registry.save(cfg, data))
-
-      local disposition = managed and "setup pending" or "retained"
-      local ran, r = pcall(git.add_worktree, cfg, repo, entry.path, branch, mode, base)
-      if not ran or not r or not r.ok then
-        if ran and r and git.definite_refusal(r)
-          and (not managed or registry.path_absent(entry.path))
-          and git.check_removed(cfg, repo, entry.path) then
-          update_entry(cfg, entry, "git_add", disposition, release_entry)
-          fail(lifecycle_error(entry, "git_add", disposition, "git worktree add failed: " .. r.stderr))
+        local entry = {
+          slug = slug, repo = repo, path = root .. "/" .. slug, branch = branch,
+          base = base, index = index, port_base = port_base, port_count = cfg.port_block_size,
+          db_name = names.db_name(slug), redis_db = index % 16, session_id = sid,
+          blocks = {}, created_at = os.time(), status = "creating", pr_head_sha = pr_head_sha,
+          registration_id = registration_id, operation_token = token, phase = "git_add",
+        }
+        if managed then
+          entry.database_setup = true
+          if hooks.teardown then
+            entry.teardown_argv = { unpack(hooks.teardown) }
+          end
         end
-        fail(lifecycle_error(entry, "git_add", disposition,
-          "Git creation may have acted. Inspect the saved path and registration before releasing the allocation."))
-      end
+        data.entries[slug] = entry
+        assert(registry.save(cfg, data))
 
-      local setup
-      if managed then
-        local marker, marker_err = git.registration_marker(cfg, repo, entry.path)
-        if not marker then fail(lifecycle_error(entry, "marker", disposition, marker_err)) end
-        check_claim(cfg, entry, "marker", disposition)
-        local written, write_err = registry.write_file(marker, registration_id .. "\n")
-        if not written then fail(lifecycle_error(entry, "marker", disposition, write_err)) end
-        entry = update_entry(cfg, entry, "setup", disposition, function(current)
-          current.phase = "setup_pending"
+        local disposition = managed and "setup pending" or "retained"
+        local ran, r = pcall(git.add_worktree, cfg, repo, entry.path, branch, mode, base)
+        if not ran or not r or not r.ok then
+          if ran and r and git.definite_refusal(r)
+            and (not managed or registry.path_absent(entry.path))
+            and git.check_removed(cfg, repo, entry.path) then
+            update_entry(cfg, entry, "git_add", disposition, release_entry)
+            fail(lifecycle_error(entry, "git_add", disposition, "git worktree add failed: " .. r.stderr))
+          end
+          fail(lifecycle_error(entry, "git_add", disposition,
+            "Git creation may have acted. Inspect the saved path and registration before releasing the allocation."))
+        end
+
+        local setup
+        if managed then
+          local marker, marker_err = git.registration_marker(cfg, repo, entry.path)
+          if not marker then fail(lifecycle_error(entry, "marker", disposition, marker_err)) end
+          check_claim(cfg, entry, "marker", disposition)
+          local written, write_err = registry.write_file(marker, registration_id .. "\n")
+          if not written then fail(lifecycle_error(entry, "marker", disposition, write_err)) end
+          entry = update_entry(cfg, entry, "setup", disposition, function(current)
+            current.phase = "setup_pending"
+            return current
+          end)
+          local setup_err
+          setup, setup_err = database.setup(cfg, entry, registration_id)
+          if not setup then
+            fail(lifecycle_error(entry, "setup", "uncertain",
+              setup_err .. ". Inspect the saved registration and verify ownership manually before cleanup."))
+          end
+          disposition = setup.status == "created" and "owned" or "retained"
+        end
+        entry = update_entry(cfg, entry, "setup result", disposition, function(current)
+          current.phase = "panes_pending"
+          if setup then
+            current.database_status = setup.status
+            current.database_receipt = setup.receipt
+          end
           return current
         end)
-        local setup_err
-        setup, setup_err = database.setup(cfg, entry, registration_id)
-        if not setup then
-          fail(lifecycle_error(entry, "setup", "uncertain",
-            setup_err .. ". Inspect the saved registration and verify ownership manually before cleanup."))
-        end
-        disposition = setup.status == "created" and "owned" or "retained"
-      end
-      entry = update_entry(cfg, entry, "setup result", disposition, function(current)
-        current.phase = "panes_pending"
-        if setup then
-          current.database_status = setup.status
-          current.database_receipt = setup.receipt
-        end
-        return current
-      end)
 
-      -- An interrupted call leaves its operation claim intact.
-      local opened, w, err = pcall(function()
-        return rex.session.new_window{
-          session_id = sid, window_label = cfg.label_prefix .. "." .. slug,
-          layout = panes.layout(cfg, entry), focus = args.focus,
+        -- An interrupted call leaves its operation claim intact.
+        local opened, w, err = pcall(function()
+          return rex.session.new_window{
+            session_id = sid, window_label = cfg.label_prefix .. "." .. slug,
+            layout = panes.layout(cfg, entry), focus = args.focus,
+          }
+        end)
+        if not opened then
+          fail(lifecycle_error(entry, "panes", disposition,
+            "window startup was interrupted. Inspect the window and saved registration before recovery."))
+        end
+        if not w then
+          local detail = "could not open the window: " .. tostring(err)
+          if not managed then
+            check_claim(cfg, entry, "panes", disposition)
+            local removed, result = pcall(git.remove_worktree, cfg, repo, entry.path)
+            if removed and result and result.ok then
+              update_entry(cfg, entry, "panes", disposition, release_entry)
+              fail(lifecycle_error(entry, "panes", disposition, detail))
+            end
+            if removed and result and git.definite_refusal(result) then
+              update_entry(cfg, entry, "panes", disposition, clear_claim)
+              fail(lifecycle_error(entry, "panes", disposition,
+                detail .. ". Git refused rollback: " .. result.stderr .. ". Run worktree_teardown after resolving it."))
+            end
+            fail(lifecycle_error(entry, "panes", disposition, detail
+              .. ". Git rollback is uncertain. See recovery in docs/RELEASING.md."))
+          end
+          update_entry(cfg, entry, "panes", disposition, clear_claim)
+          fail(lifecycle_error(entry, "panes", disposition, detail .. ". Run worktree_teardown for this registration."))
+        end
+
+        local blocks, why = block_roles(w)
+        if not blocks then
+          update_entry(cfg, entry, "panes", disposition, function(current)
+            if type(w) == "table" and is_string(w.window_id) then current.window_id = w.window_id end
+            return clear_claim(current)
+          end)
+          fail(lifecycle_error(entry, "panes", disposition, "invalid Rex window response: " .. why))
+        end
+        entry = update_entry(cfg, entry, "panes", disposition, function(current)
+          current.blocks = blocks
+          current.window_id, current.status, current.phase = w.window_id, "ready", "ready"
+          return clear_claim(current)
+        end)
+
+        return {
+          slug = slug, path = entry.path, branch = branch, port_base = port_base,
+          port_range_end = port_base + entry.port_count - 1, db_name = entry.db_name,
+          window_id = w.window_id, blocks = entry.blocks, warnings = warnings,
+          database_disposition = disposition,
         }
       end)
-      if not opened then
-        fail(lifecycle_error(entry, "panes", disposition,
-          "window startup was interrupted. Inspect the window and saved registration before recovery."))
-      end
-      if not w then
-        local detail = "could not open the window: " .. tostring(err)
-        if not managed then
-          check_claim(cfg, entry, "panes", disposition)
-          local removed, result = pcall(git.remove_worktree, cfg, repo, entry.path)
-          if removed and result and result.ok then
-            update_entry(cfg, entry, "panes", disposition, release_entry)
-            fail(lifecycle_error(entry, "panes", disposition, detail))
-          end
-          if removed and result and git.definite_refusal(result) then
-            update_entry(cfg, entry, "panes", disposition, clear_claim)
-            fail(lifecycle_error(entry, "panes", disposition,
-              detail .. ". Git refused rollback: " .. result.stderr .. ". Run worktree_teardown after resolving it."))
-          end
-          fail(lifecycle_error(entry, "panes", disposition, detail
-            .. ". Git rollback is uncertain. See recovery in docs/RELEASING.md."))
-        end
-        update_entry(cfg, entry, "panes", disposition, clear_claim)
-        fail(lifecycle_error(entry, "panes", disposition, detail .. ". Run worktree_teardown for this registration."))
-      end
-      entry = update_entry(cfg, entry, "panes", disposition, function(current)
-        for i, role in ipairs(panes.ROLES) do current.blocks[role] = w.block_ids[i] end
-        current.window_id, current.status, current.phase = w.window_id, "ready", "ready"
-        return clear_claim(current)
-      end)
+    end,
+  }
+end
 
-      return {
-        slug = slug, path = entry.path, branch = branch, port_base = port_base,
-        port_range_end = port_base + entry.port_count - 1, db_name = entry.db_name,
-        window_id = w.window_id, blocks = entry.blocks, warnings = warnings,
-        database_disposition = disposition,
-      }
+local function database_effect(cfg, entry)
+  if not entry.database_setup then return "retained" end
+  if entry.phase ~= "ready" and entry.phase ~= "panes_pending"
+    and entry.phase ~= "git_removed" and entry.phase ~= "database_finished" then
+    return nil, "setup or Git creation is uncertain. Verify the saved registration and recover manually"
+  end
+  if entry.database_status == "unowned" and not entry.database_receipt then return "retained" end
+  if entry.database_status ~= "created" or type(entry.database_receipt) ~= "string"
+    or entry.database_receipt == "" or entry.database_receipt:find("%z")
+    or not entry.registration_id then
+    return nil, "ownership evidence is incomplete. Verify the saved registration and recover manually"
+  end
+  if not entry.teardown_argv then return "retained" end
+  if entry.phase == "database_finished" then return "dropped" end
+  local hooks = config.database_hooks_for(cfg, entry.repo)
+  if not hooks or not hooks.teardown or not registry.same_entry(entry.teardown_argv, hooks.teardown) then
+    return nil, "database teardown command changed. Restore the saved command before retrying"
+  end
+  return "drop"
+end
+
+local function check_marker(cfg, entry)
+  if not is_string(entry.registration_id) then fail("missing database registration ID") end
+  local marker, err = git.registration_marker(cfg, entry.repo, entry.path)
+  if not marker then fail("cannot verify the saved worktree: " .. tostring(err)) end
+  local f = io.open(marker, "rb")
+  if not f then fail("worktree registration marker is missing") end
+  local owner = f:read("*a")
+  if not f:close() or owner ~= entry.registration_id .. "\n" then
+    fail("worktree registration marker does not match the saved registration")
+  end
+end
+
+-- worktree_open ------------------------------------------------------------
+
+local function require_ready(entry, slug)
+  if entry.status ~= "ready" or entry.operation_token or (entry.phase and entry.phase ~= "ready") then fail("worktree '" .. slug .. "' is not ready; inspect its registration") end
+  local function integer(value, low, high)
+    return type(value) == "number" and value >= low and value <= high and value % 1 == 0
+  end
+  if entry.slug ~= slug or not is_string(entry.branch) or not is_string(entry.path)
+    or not is_string(entry.repo) or entry.path:sub(1, 1) ~= "/" or entry.repo:sub(1, 1) ~= "/"
+    or not integer(entry.port_base, 1, 65535) or not integer(entry.port_count, 1, 65536 - entry.port_base)
+    or not integer(entry.index, 0, 65535) or not integer(entry.redis_db, 0, 15)
+    or not is_string(entry.db_name) or not is_string(entry.session_id) or not is_string(entry.window_id)
+    or type(entry.blocks) ~= "table" then
+    fail("incomplete registration for '" .. slug .. "'; inspect its checkout, allocation and Rex IDs")
+  end
+end
+
+local function index_ids(list, key)
+  if type(list) ~= "table" then return nil end
+  local found, length = {}, #list
+  for i, item in pairs(list) do
+    if type(i) ~= "number" or i % 1 ~= 0 or i < 1 or i > length
+      or type(item) ~= "table" or not is_string(item[key]) or found[item[key]] then
+      return nil
+    end
+    found[item[key]] = true
+  end
+  for i = 1, length do
+    if list[i] == nil then return nil end
+  end
+  return found
+end
+
+local function attempt(fn, ...)
+  local ok, value, err = pcall(fn, ...)
+  if not ok then return nil, value end
+  return value, err
+end
+
+local function sessions()
+  local result, err = attempt(rex.call, "session.list")
+  local ids = type(result) == "table" and index_ids(result.sessions, "session_id")
+  return ids or nil, err or "malformed session.list response"
+end
+
+local function view_windows(sid)
+  local view, err = attempt(rex.session.view, { session_id = sid })
+  if not view then return nil, err or "session view failed", true end
+  local windows = type(view) == "table" and view.session_id == sid and index_ids(view.windows, "window_id")
+  return windows or nil, "malformed session.view response"
+end
+
+local function recorded_window_live(entry, invoking_sid)
+  local ids, problem = sessions()
+  if not ids then return nil, problem end
+  if not ids[entry.session_id] then return false end
+  if entry.session_id ~= invoking_sid then
+    local attached, err = attempt(rex.call, "session.attach_all", { event_scope = "session" })
+    if type(attached) ~= "table" then return nil, err or "session.attach_all failed" end
+  end
+  local windows, err, view_failed = view_windows(entry.session_id)
+  if windows then return windows[entry.window_id] == true end
+  if view_failed then
+    local fresh = sessions()
+    if fresh and not fresh[entry.session_id] then return false end
+  end
+  return nil, err
+end
+
+local function pending_recovery(slug, problem)
+  fail("retryable: reopen of '" .. slug .. "' needs inspection (" .. tostring(problem)
+    .. "); see Pending reopen recovery in README.md")
+end
+
+local function clear_pending(cfg, slug)
+  local cleared, err = registry.clear_pending(cfg, slug)
+  if not cleared then pending_recovery(slug, err) end
+end
+
+local function open_result(status, entry)
+  return {
+    status = status, slug = entry.slug, session_id = entry.session_id,
+    window_id = entry.window_id, blocks = entry.blocks,
+  }
+end
+
+function M.open(cfg)
+  return {
+    name = "worktree_open",
+    title = "Worktree: Open registered checkout",
+    description = "Open a registered checkout in the current Rex session with its existing runtime allocation.",
+    category = "Worktrees",
+    keywords = "git worktree reopen resume",
+    args = { slug = "string" },
+    run = function(ctx, args)
+      local sid = need_session(ctx)
+      local slug = args.slug
+      if not is_string(slug) or not slug:match("^[%w%-]+$") then fail("pass an exact registered slug=SLUG") end
+      return registry.with_lock(cfg, function()
+        local entry = load_registry(cfg).entries[slug]
+        if type(entry) ~= "table" then fail("no registered worktree '" .. slug .. "'") end
+        require_ready(entry, slug)
+        local valid, why = git.validate_registered(cfg, entry)
+        if not valid then fail("cannot open '" .. slug .. "': " .. why .. "; inspect the registered checkout") end
+
+        if entry.database_setup then
+          local effect, err = database_effect(cfg, entry)
+          if not effect then fail(err) end
+          check_marker(cfg, entry)
+        end
+
+        local live, lookup_err = recorded_window_live(entry, sid)
+        if live == nil then fail("retryable: cannot confirm the recorded Rex window: " .. tostring(lookup_err)) end
+        local pending, pending_err = registry.pending(cfg, slug)
+        if pending_err then pending_recovery(slug, pending_err) end
+        if live then
+          if pending and pending.slug == slug and pending.session_id == entry.session_id
+            and pending.window_id == entry.window_id then clear_pending(cfg, slug) end
+          return open_result("already_open", entry)
+        end
+        if pending then pending_recovery(slug, "a previous window creation has an unresolved outcome") end
+
+        local before, view_err = view_windows(sid)
+        if not before then fail("retryable: cannot inspect the invocation session: " .. tostring(view_err)) end
+        local label = cfg.label_prefix .. "." .. slug
+        local layout = panes.layout(cfg, entry)
+        pending = { slug = slug, session_id = sid, label = label }
+        assert(registry.save_pending(cfg, pending))
+        local window, create_err = attempt(rex.session.new_window, {
+          session_id = sid, window_label = label, layout = layout, focus = false,
+        })
+        local returned = type(window) == "table" and window.window_id
+        if not is_string(returned) or before[returned]
+          or (window.session_id ~= nil and window.session_id ~= sid) then
+          if not window then
+            local fresh = sessions()
+            if fresh and not fresh[sid] then
+              clear_pending(cfg, slug)
+              fail("retryable: the invocation session disappeared: " .. tostring(create_err))
+            end
+          end
+          pending_recovery(slug, create_err or "Rex did not provide an attributable window ID")
+        end
+
+        pending.window_id = returned
+        local recorded, record_err = attempt(registry.save_pending, cfg, pending)
+        local blocks, block_err = block_roles(window)
+        local data, load_err = attempt(registry.load, cfg)
+        local problem = record_err or block_err or load_err
+        if recorded and blocks and data then
+          if registry.same_entry(data.entries[slug], entry) then
+            entry = data.entries[slug]
+            entry.session_id, entry.window_id, entry.blocks = sid, returned, blocks
+            local saved, save_err = attempt(registry.save, cfg, data)
+            if saved then
+              clear_pending(cfg, slug)
+              return open_result("opened", entry)
+            end
+            problem = save_err
+          else
+            problem = "the registry entry changed during reopen"
+          end
+        end
+
+        attempt(rex.session.close_window, { session_id = sid, window_id = returned })
+        local after = view_windows(sid)
+        local fresh
+        if not after then fresh = sessions() end
+        if (after and not after[returned]) or (fresh and not fresh[sid]) then
+          clear_pending(cfg, slug)
+          fail("retryable: could not reopen '" .. slug .. "': " .. tostring(problem) .. " (replacement closed)")
+        end
+        pending_recovery(slug, tostring(problem) .. "; inspect Rex session " .. sid .. ", window " .. returned)
+      end)
     end,
   }
 end
@@ -500,27 +742,6 @@ end
 
 -- worktree_teardown --------------------------------------------------------
 
-local function database_effect(cfg, entry)
-  if not entry.database_setup then return "retained" end
-  if entry.phase ~= "ready" and entry.phase ~= "panes_pending"
-    and entry.phase ~= "git_removed" and entry.phase ~= "database_finished" then
-    return nil, "setup or Git creation is uncertain. Verify the saved registration and recover manually"
-  end
-  if entry.database_status == "unowned" and not entry.database_receipt then return "retained" end
-  if entry.database_status ~= "created" or type(entry.database_receipt) ~= "string"
-    or entry.database_receipt == "" or entry.database_receipt:find("%z")
-    or not entry.registration_id then
-    return nil, "ownership evidence is incomplete. Verify the saved registration and recover manually"
-  end
-  if not entry.teardown_argv then return "retained" end
-  if entry.phase == "database_finished" then return "dropped" end
-  local hooks = config.database_hooks_for(cfg, entry.repo)
-  if not hooks or not hooks.teardown or not registry.same(entry.teardown_argv, hooks.teardown) then
-    return nil, "database teardown command changed. Restore the saved command before retrying"
-  end
-  return "drop"
-end
-
 local function check_removed(cfg, entry)
   local function check_path()
     if not registry.path_absent(entry.path) then
@@ -558,14 +779,7 @@ local function check_worktree(cfg, entry, args)
   end
 
   if entry.database_setup then
-    local marker, err = git.registration_marker(cfg, entry.repo, entry.path)
-    if not marker then fail("cannot verify the saved worktree: " .. tostring(err)) end
-    local f = io.open(marker, "rb")
-    if not f then fail("worktree registration marker is missing") end
-    local owner = f:read("*a")
-    if not f:close() or owner ~= entry.registration_id .. "\n" then
-      fail("worktree registration marker does not match the saved registration")
-    end
+    check_marker(cfg, entry)
   else
     local main = git.main_repo(cfg, entry.repo)
     if not main or git.main_repo(cfg, entry.path) ~= main then
@@ -608,90 +822,96 @@ function M.teardown(cfg)
         if selected ~= "yes" then return { cancelled = true } end
       end
 
-      local legacy_id = entry.registration_id or assert(registry.new_id())
-      local claimed, claim_err = registry.claim(cfg, entry, legacy_id, assert(registry.new_id()))
-      if not claimed then fail(lifecycle_error(entry, "claim", effect, claim_err)) end
-      entry = claimed
-      local function stop(phase, detail)
-        update_entry(cfg, entry, phase, effect, clear_claim)
-        fail(lifecycle_error(entry, phase, effect, detail))
-      end
+      return registry.with_lock(cfg, function()
+        local pending, pending_err = registry.pending(cfg, entry.slug)
+        if pending or pending_err then
+          pending_recovery(entry.slug, pending_err or "teardown is blocked until the prior attempt is resolved")
+        end
+        local legacy_id = entry.registration_id or assert(registry.new_id())
+        local claimed, claim_err = registry.claim(cfg, entry, legacy_id, assert(registry.new_id()))
+        if not claimed then fail(lifecycle_error(entry, "claim", effect, claim_err)) end
+        entry = claimed
+        local function stop(phase, detail)
+          update_entry(cfg, entry, phase, effect, clear_claim)
+          fail(lifecycle_error(entry, phase, effect, detail))
+        end
 
-      local rechecked, still_exists, current_ignored = pcall(check_worktree, cfg, entry, args)
-      if not rechecked then stop("recheck", still_exists) end
-      if still_exists ~= exists or database_effect(cfg, entry) ~= effect then
-        stop("recheck", "worktree state or database disposition changed. Start teardown again.")
-      end
-      check_claim(cfg, entry, "recheck", effect)
-      local result = { slug = entry.slug, closed = false, forwards_closed = {},
-        discarded_ignored = exists and #current_ignored or entry.discarded_ignored or 0 }
-      if exists then
-        local ran, r = pcall(git.remove_worktree, cfg, entry.repo, entry.path)
-        if not ran or not r or not r.ok then
-          if ran and r and git.definite_refusal(r) then
-            stop("git_remove", "git worktree remove failed, nothing closed, allocation kept: " .. r.stderr)
+        local rechecked, still_exists, current_ignored = pcall(check_worktree, cfg, entry, args)
+        if not rechecked then stop("recheck", still_exists) end
+        if still_exists ~= exists or database_effect(cfg, entry) ~= effect then
+          stop("recheck", "worktree state or database disposition changed. Start teardown again.")
+        end
+        check_claim(cfg, entry, "recheck", effect)
+        local result = { slug = entry.slug, closed = false, forwards_closed = {},
+          discarded_ignored = exists and #current_ignored or entry.discarded_ignored or 0 }
+        if exists then
+          local ran, r = pcall(git.remove_worktree, cfg, entry.repo, entry.path)
+          if not ran or not r or not r.ok then
+            if ran and r and git.definite_refusal(r) then
+              stop("git_remove", "git worktree remove failed, nothing closed, allocation kept: " .. r.stderr)
+            end
+            fail(lifecycle_error(entry, "git_remove", effect,
+              "Git removal is uncertain. Verify the saved worktree manually before recovery."))
           end
-          fail(lifecycle_error(entry, "git_remove", effect,
-            "Git removal is uncertain. Verify the saved worktree manually before recovery."))
+          entry = update_entry(cfg, entry, "git_remove", effect, function(current)
+            current.phase = "git_removed"
+            current.discarded_ignored = result.discarded_ignored
+            return current
+          end)
         end
-        entry = update_entry(cfg, entry, "git_remove", effect, function(current)
-          current.phase = "git_removed"
-          current.discarded_ignored = result.discarded_ignored
-          return current
-        end)
-      end
 
-      if effect == "drop" then
-        if entry.phase ~= "git_removed" then stop("database_teardown", "Git removal was not recorded") end
-        local removed, removal_err = pcall(check_removed, cfg, entry)
-        if not removed then stop("database_teardown", removal_err) end
-        if database_effect(cfg, entry) ~= effect then
-          stop("database_teardown", "database disposition changed. Restore the saved configuration before retrying.")
+        if effect == "drop" then
+          if entry.phase ~= "git_removed" then stop("database_teardown", "Git removal was not recorded") end
+          local removed, removal_err = pcall(check_removed, cfg, entry)
+          if not removed then stop("database_teardown", removal_err) end
+          if database_effect(cfg, entry) ~= effect then
+            stop("database_teardown", "database disposition changed. Restore the saved configuration before retrying.")
+          end
+          check_claim(cfg, entry, "database_teardown", effect)
+          local dropped, hook_err, exited = database.teardown(cfg, entry, entry.registration_id, entry.database_receipt)
+          if not dropped then
+            local detail = hook_err .. ". Saved Git removal, ownership and allocation were retained."
+            if exited then stop("database_teardown", detail .. " Retry teardown.") end
+            fail(lifecycle_error(entry, "database_teardown", effect,
+              detail .. " Verify the helper has stopped before recovering the operation claim."))
+          end
+          effect = "dropped"
         end
-        check_claim(cfg, entry, "database_teardown", effect)
-        local dropped, hook_err, exited = database.teardown(cfg, entry, entry.registration_id, entry.database_receipt)
-        if not dropped then
-          local detail = hook_err .. ". Saved Git removal, ownership and allocation were retained."
-          if exited then stop("database_teardown", detail .. " Retry teardown.") end
-          fail(lifecycle_error(entry, "database_teardown", effect,
-            detail .. " Verify the helper has stopped before recovering the operation claim."))
+        if entry.phase ~= "database_finished" then
+          entry = update_entry(cfg, entry, "database_completion", effect, function(current)
+            current.phase = "database_finished"
+            current.discarded_ignored = result.discarded_ignored
+            return current
+          end)
         end
-        effect = "dropped"
-      end
-      if entry.phase ~= "database_finished" then
-        entry = update_entry(cfg, entry, "database_completion", effect, function(current)
-          current.phase = "database_finished"
-          current.discarded_ignored = result.discarded_ignored
-          return current
-        end)
-      end
 
-      -- Collect forward IDs with the allocation still reserved, then release it
-      -- before closing the forwards and the window this action may run in.
-      local rex_bin = resolve_rex_bin(cfg)
-      local ids = {}
-      for _, f in ipairs(forwards(cfg, entry.session_id, rex_bin)) do
-        if in_block(entry, forward_port(f)) then ids[#ids + 1] = f.block_id end
-      end
-      update_entry(cfg, entry, "allocation_release", effect, release_entry)
-      result.freed = { port_base = entry.port_base, db_name = entry.db_name }
-      result.database_disposition = effect
-      result.note = "branch " .. entry.branch .. " was kept (git branch -d to delete it); database " .. entry.db_name
-        .. (effect == "dropped" and " was dropped" or " is NOT dropped, drop it before reusing this branch name")
-      if #ids > 0 then
-        local cmd = { rex_bin, "forward", "close", "--session", entry.session_id }
-        for _, id in ipairs(ids) do cmd[#cmd + 1] = id end
-        rex.exec(cmd) -- docs: reference/cli `rex forward close`
-        result.forwards_closed = ids
-      end
+        -- Collect forward IDs with the allocation still reserved, then release it
+        -- before closing the forwards and the window this action may run in.
+        local rex_bin = resolve_rex_bin(cfg)
+        local ids = {}
+        for _, f in ipairs(forwards(cfg, entry.session_id, rex_bin)) do
+          if in_block(entry, forward_port(f)) then ids[#ids + 1] = f.block_id end
+        end
+        update_entry(cfg, entry, "allocation_release", effect, release_entry)
+        result.freed = { port_base = entry.port_base, db_name = entry.db_name }
+        result.database_disposition = effect
+        result.note = "branch " .. entry.branch .. " was kept (git branch -d to delete it); database " .. entry.db_name
+          .. (effect == "dropped" and " was dropped" or " is NOT dropped, drop it before reusing this branch name")
+        if #ids > 0 then
+          local cmd = { rex_bin, "forward", "close", "--session", entry.session_id }
+          for _, id in ipairs(ids) do cmd[#cmd + 1] = id end
+          rex.exec(cmd) -- docs: reference/cli `rex forward close`
+          result.forwards_closed = ids
+        end
 
-      -- 4. Panes last. docs: reference/lua rex.session.close_window (observed to close every block)
-      if entry.window_id then
-        local _, err = rex.session.close_window{ session_id = entry.session_id, window_id = entry.window_id }
-        result.closed = err == nil
-        result.close_error = err -- already-closed windows/sessions land here; not fatal
-      end
-      return result
+        -- 4. Panes last. docs: reference/lua rex.session.close_window (observed to close every block)
+        if entry.window_id then
+          local _, err = rex.session.close_window{ session_id = entry.session_id, window_id = entry.window_id }
+          result.closed = err == nil
+          result.close_error = err -- already-closed windows/sessions land here; not fatal
+        end
+        return result
+      end)
     end,
   }
 end

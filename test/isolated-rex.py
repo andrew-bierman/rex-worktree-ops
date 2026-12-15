@@ -26,10 +26,8 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def run(root, binary, fixture):
+def run(root, binary, fixture, restart):
     endpoint = f"unix://{root}/rex.sock"
-    config = root / "init.lua"
-    config.write_text("-- Empty smoke configuration.\n")
     (root / "bin").mkdir()
     env = {
         "HOME": str(root),
@@ -70,48 +68,69 @@ def run(root, binary, fixture):
         local_shim.write_text(shim.read_text())
         local_shim.chmod(0o700)
 
-    require_unreachable()
-    with (root / "rex.log").open("w+") as log:
-        server = subprocess.Popen(
-            [binary, "--autostart=false", "server", "run", "--listen", endpoint,
-             "--config", str(config), "--state-dir", str(root / "server"),
-             "--block-dir", str(root / "blocks"), "--restore=false", "--tailscale=false",
-             "--no-fs", "--log-level=warn"],
-            env=server_env, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            start_new_session=True,
-        )
-        try:
-            deadline = time.monotonic() + 5
-            while not (root / "rex.sock").is_socket():
-                if server.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("Disposable Rex server did not start")
-                time.sleep(0.05)
-            identity = json.loads(request("whoami", "--json").stdout)
-            if (identity.get("endpoint"), identity.get("pid"), identity.get("session_count"),
-                    identity.get("tailscale", {}).get("state")) != (endpoint, server.pid, 0, "disabled"):
-                raise RuntimeError(f"Unexpected Rex fixture identity: {identity}")
-            print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']})", flush=True)
-            process = subprocess.Popen(
-                fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
+    config = root / "config/rex/init.lua"
+    config.parent.mkdir()
+    config.write_text("-- Empty smoke configuration.\n")
+
+    def run_phase(phase, prior_pid):
+        require_unreachable()
+        with (root / f"rex-{phase}.log").open("w+") as log:
+            server = subprocess.Popen(
+                [binary, "--autostart=false", "server", "run", "--listen", endpoint,
+                 "--config", str(config), "--state-dir", str(root / "server"),
+                 "--block-dir", str(root / "blocks"), "--restore=false", "--tailscale=false",
+                 "--no-fs", "--log-level=warn"],
+                env=server_env, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                start_new_session=True,
             )
             try:
-                status = process.wait(timeout=180)
+                deadline = time.monotonic() + 5
+                while not (root / "rex.sock").is_socket():
+                    if server.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("Disposable Rex server did not start")
+                    time.sleep(0.05)
+                identity = json.loads(request("whoami", "--json").stdout)
+                if (identity.get("endpoint"), identity.get("pid"), identity.get("session_count"),
+                        identity.get("tailscale", {}).get("state")) != (endpoint, server.pid, 0, "disabled"):
+                    raise RuntimeError(f"Unexpected Rex fixture identity: {identity}")
+                if server.pid == prior_pid:
+                    raise RuntimeError("Rex restart reused the old fixture PID")
+                print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']})", flush=True)
+                if phase == "restart":
+                    print(f"Verified fresh fixture PID {server.pid} after stopping {prior_pid}", flush=True)
+                process = subprocess.Popen(
+                    fixture, env=dict(env, REX_TEST_PHASE=phase), stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                try:
+                    status = process.wait(timeout=180)
+                finally:
+                    stop(process)
+                if json.loads(request("session", "ls", "--json").stdout)["sessions"]:
+                    raise RuntimeError("The smoke fixture left sessions behind")
+                if status:
+                    log.seek(0)
+                    print(log.read(), file=sys.stderr, end="")
+            except (RuntimeError, subprocess.SubprocessError):
+                log.seek(0)
+                print(log.read(), file=sys.stderr, end="")
+                raise
             finally:
-                stop(process)
-            if json.loads(request("session", "ls", "--json").stdout)["sessions"]:
-                raise RuntimeError("The smoke fixture left sessions behind")
-        except (RuntimeError, subprocess.SubprocessError):
-            log.seek(0)
-            print(log.read(), file=sys.stderr, end="")
-            raise
-        finally:
-            stop(server)
-    require_unreachable()
+                stop(server)
+        require_unreachable()
+        return status, server.pid
+
+    result = 0
+    prior_pid = None
+    for phase in ("prepare", "restart") if restart else ("single",):
+        result, prior_pid = run_phase(phase, prior_pid)
+        if result:
+            break
     shim_result = subprocess.run([str(shim), "whoami"], env=env, capture_output=True)
     if shim_result.returncode != 4:
         raise RuntimeError("The fixture Rex shim did not refuse the stopped server")
     print("Verified empty fixture session list and stopped socket", flush=True)
-    return status
+    return result
 
 
 if __name__ == "__main__":
@@ -119,12 +138,16 @@ if __name__ == "__main__":
         signal.signal(signum, interrupted)
     rex = shutil.which("rex")
     if rex is None:
-        raise SystemExit("Rex is required on PATH (verified with preview.25 / API 24)")
+        raise SystemExit("Rex is required on PATH (verified with Rex 1.0.1 / API 31)")
     # A short path under ~/.cache avoids /tmp (RAM tmpfs) and stays under Unix socket limits.
     parent = os.environ.get("TMPDIR")
     if not parent:
         cache_base = Path.home() / ".cache" / "rex-worktree-ops" / "t"
         cache_base.mkdir(parents=True, exist_ok=True)
         parent = str(cache_base)
+    fixture = sys.argv[1:]
+    restart = fixture[:1] == ["--restart"]
+    if restart:
+        fixture = fixture[1:]
     with tempfile.TemporaryDirectory(prefix="r-", dir=parent) as tmp:
-        raise SystemExit(run(Path(tmp).resolve(), os.path.abspath(rex), sys.argv[1:]))
+        raise SystemExit(run(Path(tmp).resolve(), os.path.abspath(rex), fixture, restart))

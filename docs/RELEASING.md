@@ -64,15 +64,19 @@ On first install, back up the Rex config if it exists and add the [README setup]
 "$rex_binary" --autostart=false -S "$rxw_endpoint" config check "$rxw_init"
 ```
 
-Expect exit 0 and `actions: 4` for a config that only loads Worktree Ops. The [drill evidence](release-evidence/pinned-install-recovery.md#action-registration) shows how to check the four names when Rex reports the count alone.
+Expect exit 0 and `actions: 5` for a config that only loads the version with `worktree_open`. Use `rex actions --json` on the intended endpoint to check names after activating the config. Older recovery pins can report four actions. The [drill evidence](release-evidence/pinned-install-recovery.md#action-registration) records the earlier four-action result.
 
-For an authorized live install, use the same Rex build as the target server and run `"$rex_binary" --autostart=false -S "$rxw_endpoint" config reload` after the check passes. Verify `worktree_new`, `worktree_ports`, `worktree_preview`, and `worktree_teardown` in a throwaway session. Record the installed SHA, config-check result, and connected-app observations.
+For an authorized live install, use the same Rex build as the target server and run `"$rex_binary" --autostart=false -S "$rxw_endpoint" config reload` after the check passes. Verify `worktree_new`, `worktree_open`, `worktree_ports`, `worktree_preview`, and `worktree_teardown` in a throwaway session. For reopen, pass the session and registered slug explicitly. Record the installed SHA, config-check result, and connected-app observations. [Reopen invocation](../README.md#reopen-a-worktree)
+
+The reopen release reads existing version-1 registry entries. Use one installed plugin version at a time against a registry.
 
 ## Recover
 
 If validation or activation fails, restore the last independently verified plugin SHA in the same checkout. Set `known_good_commit` to that full SHA.
 
 Before restoring a revision that predates `database_hooks`, stop hook actions, back up the registry privately, and finish cleanup of managed registrations with the hook-aware revision or hand it off with the original registration and ownership evidence. Remove `database_hooks` from Rex config before validating the old revision. Keep the old revision away from any registry with unresolved managed registrations until those entries have been reconciled. An older teardown can discard pending ownership evidence.
+
+Before switching to a revision without the writer lock, finish in-flight actions and resolve pending reopen records on the intended server. Preserve the version-1 registry and its allocations through the checkout change. [Pending reopen recovery](../README.md#pending-reopen-recovery)
 
 ```bash
 (

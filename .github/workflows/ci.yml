@@ -23,6 +23,8 @@ jobs:
         run: |
           bash -n test/smoke.sh
           bash -n test/isolated.sh
+          bash -n test/isolated-db.sh
+          bash -n test/isolated-db-fixture.sh
           bash -n test/minimal-path-e2e.sh
           bash -n test/install.sh
           bash -n install.sh
@@ -100,3 +102,4 @@ jobs:
             exit 1
           fi
           TMPDIR="$scratch" bash test/isolated.sh
+          TMPDIR="$scratch" bash test/isolated-db.sh

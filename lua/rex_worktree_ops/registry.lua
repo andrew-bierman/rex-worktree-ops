@@ -1,20 +1,63 @@
--- Allocation registry: one JSON file mapping slug -> allocation entry.
--- Spike: Lua has no file locking, so writes go to a temp file and are renamed
--- into place (atomic on one filesystem). load -> change -> save must not yield
--- (no rex.exec in between) so two actions cannot interleave; see DESIGN.md.
+-- Version-1 allocation registry. Writers share a filesystem guard across
+-- configured actions and scripts, and publish complete JSON files by rename.
 local M = {}
 
-local function missing(err, code)
-  -- Rex supplies a generic io.open status and no numeric os.rename errno.
-  return code == 2 or (type(err) == "string"
-    and err:match(": no such file or directory$") ~= nil)
+function M.missing_file(err, code)
+  return code == 2 or (type(err) == "string" and err:lower():match(": no such file or directory$") ~= nil)
+end
+
+local function read_json(path)
+  local f, err, code = io.open(path, "rb")
+  if not f then
+    if M.missing_file(err, code) then return nil end
+    return nil, "cannot read " .. path .. ": " .. tostring(err)
+  end
+  local text, read_err = f:read("*a")
+  local closed, close_err = f:close()
+  if not text or not closed then return nil, "cannot read " .. path .. ": " .. tostring(read_err or close_err) end
+  local data, decode_err = rex.json.decode(text)
+  if type(data) ~= "table" then return nil, "invalid JSON in " .. path .. ": " .. tostring(decode_err) end
+  return data
+end
+
+local function exec(argv)
+  local r, err = rex.exec(argv, { timeout = 3 })
+  return r and r.ok, err or (r and r.stderr) or "command failed"
+end
+
+function M.with_lock(cfg, run)
+  local ready, err = exec({ "mkdir", "-p", cfg.data_dir })
+  if not ready then error("cannot prepare registry directory: " .. err, 0) end
+  local path = cfg.registry_path .. ".lock"
+  local function acquire()
+    local got_lock, lock_err = exec({ "mkdir", path })
+    if got_lock then return true end
+    if exec({ "test", "-d", path }) then return false end
+    -- The previous owner may have released it just after our mkdir.
+    got_lock, lock_err = exec({ "mkdir", path })
+    if got_lock then return true end
+    if exec({ "test", "-d", path }) then return false end
+    error("cannot acquire registry lock " .. path .. ": " .. lock_err, 0)
+  end
+  if not acquire() then
+    error("registry is busy; retry after the active action finishes (lock: " .. path .. ")", 0)
+  end
+  local ok, result = pcall(run)
+  local release_ok, released, release_err = pcall(exec, { "rmdir", path })
+  if not release_ok or not released then
+    local detail = release_ok and release_err or released
+    error("cannot release registry lock " .. path .. ": " .. tostring(detail)
+      .. (ok and "" or " (action error: " .. tostring(result) .. ")"), 0)
+  end
+  if not ok then error(result, 0) end
+  return result
 end
 
 function M.path_absent(path)
   -- A same-path rename is a no-op for an existing directory entry and sees
   -- dangling symlinks. Errors other than ENOENT do not establish absence.
   local ok, err, code = os.rename(path, path)
-  return not ok and missing(err, code)
+  return not ok and M.missing_file(err, code)
 end
 
 function M.new_id()
@@ -27,20 +70,12 @@ function M.new_id()
   return (bytes:gsub(".", function(byte) return ("%02x"):format(byte:byte()) end))
 end
 
--- Creates the data dir. Call before load/save, never between them (it yields).
-function M.ensure_dir(cfg)
-  -- docs: reference/lua rex.exec
-  local r, err = rex.exec({ "mkdir", "-p", cfg.data_dir })
-  if not r or not r.ok then return nil, err or (r and r.stderr) end
-  return true
-end
-
 function M.load(cfg)
   local path = cfg.registry_path
   local prefix = "registry unreadable (" .. path .. "): "
   local f, open_err, code = io.open(path, "rb")
   if not f then
-    if missing(open_err, code) and M.path_absent(path) then return { version = 1, entries = {} } end
+    if M.missing_file(open_err, code) and M.path_absent(path) then return { version = 1, entries = {} } end
     return nil, prefix .. tostring(open_err)
   end
   local text, read_err = f:read("*a")
@@ -68,25 +103,57 @@ function M.write_file(path, text)
   return true
 end
 
-function M.save(cfg, data)
-  local tmp = cfg.registry_path .. ".tmp"
+local function write_json(path, data)
+  local tmp = path .. ".tmp"
   -- docs: reference/lua rex.json.encode
   local text, err = rex.json.encode(data, { indent = true })
   if not text then return nil, err end
-  local ok, write_err = M.write_file(tmp, text .. "\n")
-  if not ok then return nil, write_err end
-  local renamed, rename_err = os.rename(tmp, cfg.registry_path)
-  if not renamed then return nil, rename_err end
+  local f, ferr = io.open(tmp, "wb")
+  if not f then return nil, ferr end
+  local written, werr = f:write(text .. "\n")
+  local closed, cerr = f:close()
+  if not written or not closed then
+    os.remove(tmp)
+    return nil, werr or cerr or "could not write " .. tmp
+  end
+  local ok, rerr = os.rename(tmp, path)
+  if not ok then
+    os.remove(tmp)
+    return nil, rerr
+  end
   return true
 end
 
-function M.same(a, b)
+function M.save(cfg, data)
+  return write_json(cfg.registry_path, data)
+end
+
+local function pending_path(cfg, slug)
+  assert(type(slug) == "string" and slug:match("^[%w%-]+$"), "invalid registered slug")
+  return cfg.registry_path .. ".reopen." .. slug .. ".json"
+end
+
+function M.pending(cfg, slug)
+  return read_json(pending_path(cfg, slug))
+end
+
+function M.save_pending(cfg, pending)
+  return write_json(pending_path(cfg, pending.slug), pending)
+end
+
+function M.clear_pending(cfg, slug)
+  return os.remove(pending_path(cfg, slug))
+end
+
+-- Registry entries are JSON objects. Compare an entry to the one the action
+-- selected before a prompt or a yielding operation.
+function M.same_entry(a, b)
   if type(a) ~= "table" or type(b) ~= "table" then return a == b end
-  for k, v in pairs(a) do
-    if not M.same(v, b[k]) then return false end
+  for key, value in pairs(a) do
+    if not M.same_entry(value, b[key]) then return false end
   end
-  for k in pairs(b) do
-    if a[k] == nil then return false end
+  for key in pairs(b) do
+    if a[key] == nil then return false end
   end
   return true
 end
@@ -97,7 +164,7 @@ function M.claim(cfg, selected, legacy_id, token)
   local data, err = M.load(cfg)
   if not data then return nil, err end
   local current = data.entries[selected.slug]
-  if not M.same(current, selected) then return nil, "selected registration changed" end
+  if not M.same_entry(current, selected) then return nil, "selected registration changed" end
   if current.operation_token then return nil, "another operation holds this registration" end
   current.registration_id = current.registration_id or legacy_id
   current.operation_token = token
@@ -114,7 +181,7 @@ function M.owned(cfg, entry)
     or current.registration_id ~= entry.registration_id or current.operation_token ~= entry.operation_token then
     return nil, "registration or operation changed"
   end
-  if not M.same(current, entry) then return nil, "claimed registration changed" end
+  if not M.same_entry(current, entry) then return nil, "claimed registration changed" end
   return data, current
 end
 

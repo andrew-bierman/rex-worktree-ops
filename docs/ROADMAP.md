@@ -25,4 +25,4 @@ Use `rxw-mcwlf` to assemble one evidence record for a candidate reachable from `
 
 ## Later work
 
-Reopening worktree windows, database setup hooks, registry recovery, and broader platform, forwarding, and Redis coverage remain follow-ups. [Design follow-ups](DESIGN.md#not-implemented) · [Known limitations](../README.md#limitations)
+Database setup hooks, automatic registry reconciliation, and broader platform, forwarding, and Redis coverage remain follow-ups. [Reopen a worktree](../README.md#reopen-a-worktree) · [Design follow-ups](DESIGN.md#not-implemented) · [Known limitations](../README.md#limitations)

@@ -1,12 +1,13 @@
-local fixture = assert(os.getenv("WORKTREE_FIXTURE"))
-local plugin = assert(os.getenv("WORKTREE_PLUGIN_ROOT"))
+local fixture = assert(os.getenv("HOME"))
+local plugin = assert(os.getenv("XDG_CONFIG_HOME")) .. "/rex/plugins/rex-worktree-ops"
 local answer = os.getenv("WORKTREE_FIXTURE_ANSWER")
-local wt = dofile(plugin .. "/init.lua")
+local dir = plugin .. "/lua/"
+package.path = dir .. "?.lua;" .. dir .. "?/init.lua;" .. package.path
+local wt = require("rex_worktree_ops")
 
 rex.ui.pick = function(spec)
   assert(spec.title == "Remove fixture?")
   assert(spec.items[1].id == "no" and spec.items[2].id == "yes")
-  assert(spec.items[2].title:find("drop owned database wt_fixture", 1, true))
   local prompt = assert(io.open(fixture .. "/prompt", "w"))
   assert(prompt:write(answer))
   assert(prompt:close())
@@ -18,32 +19,49 @@ rex.ui.pick = function(spec)
   return "yes"
 end
 
-local db = plugin .. "/test/isolated-db-fixture.sh"
-local function pane_command(role)
-  return { "sh", "-eu", "-c", [[
-    if [ "$WORKTREE_SLUG" != default ]; then
-      test -f "$1/databases/$DB_NAME"
-    fi
-    printf '%s\n' "$DB_NAME" > "$1/pane.$WORKTREE_SLUG.$2"
-    exec sleep 180
-  ]], "fixture-pane", fixture, role }
+if answer == "single-block" then
+  local exec = rex.exec
+  local acquired = false
+  rex.exec = function(argv, ...)
+    if argv[1] ~= "mkdir" or argv[2] ~= fixture .. "/registry/registry.json.lock" then
+      return exec(argv, ...)
+    end
+    assert(not acquired, "creation attempted to reacquire the registry lock")
+    local result, err = exec(argv, ...)
+    acquired = result and result.ok
+    return result, err
+  end
+elseif answer == "inventory-error" then
+  local call = rex.call
+  rex.call = function(method, ...)
+    if method == "session.list" then return nil, "fixture inventory unavailable" end
+    return call(method, ...)
+  end
+elseif answer == "malformed-window" or answer == "ambiguous-window" or answer == "pause-window" then
+  local open = rex.session.new_window
+  rex.session.new_window = function(args)
+    if answer == "ambiguous-window" then return nil, "fixture creation timed out" end
+    if answer == "pause-window" then
+      local marker = assert(io.open(fixture .. "/reopen-in-flight", "w"))
+      assert(marker:close())
+      assert(rex.exec({ "sleep", "1.5" }).ok)
+    end
+    local window, err = open(args)
+    if window and answer == "malformed-window" then window.block_ids = {} end
+    return window, err
+  end
 end
 
 wt.setup{
   repos = { fixture .. "/repo" },
   base_ref = "main",
   data_dir = fixture .. "/registry",
+  max_worktrees = answer == "single-block" and 1 or nil,
   worktree_root = fixture .. "/managed",
-  env = { DB_NAME = "manual_override" },
-  database_hooks = {
-    [fixture .. "/repo"] = {
-      setup = { "bash", db, "setup", "literal space", "", "$HOME; $(false) *" },
-      teardown = { "bash", db, "teardown", "literal space", "", "$HOME; $(false) *" },
-    },
-  },
+  env = { FIXTURE_ENV = "{slug}-{port_base}" },
   commands = {
-    agent = pane_command("agent"),
-    dev = pane_command("dev"),
-    tests = pane_command("tests"),
+    agent = { "/bin/sh", fixture .. "/record-pane", "agent" },
+    dev = { "/bin/sh", fixture .. "/record-pane", "dev" },
+    tests = { "/bin/sh", fixture .. "/record-pane", "tests" },
   },
 }

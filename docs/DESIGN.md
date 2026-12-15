@@ -13,10 +13,15 @@ environment. Existing Rex tools only choose or create worktrees.
   `env` option (an `options.env` is silently ignored in one probe note; the schema lists none).
   `command = {"env","K=V",...,argv...}` works and `cwd` is honoured. Commands that need the
   variables must read them from a shell (`sh -c 'exec x --port "$PORT"'`).
-- **Registry is one JSON file**, via `rex.json`, in `~/.local/share/rex-worktree-ops/`.
-  No locking exists in Lua, so: write temp file then `os.rename`, and never yield
-  (`rex.exec`, `rex.ui`) between load and save so actions in one server cannot interleave.
-  Port blocks are reserved *before* `git worktree add` and released on failure.
+- **Registry writers share an atomic lock directory** beside `registry.json` in
+  `~/.local/share/rex-worktree-ops/`. They check the temporary file write and
+  close before publishing by rename. Create holds the lock from reservation
+  through publication or rollback. Teardown
+  acquires the lock after confirmation and rechecks the selected entry.
+- **Reopen checks exact IDs on the selected Rex server.** A valid session list
+  or window view establishes absence. Before creating the replacement, reopen
+  writes a pending file so an interrupted response can be inspected. It
+  publishes the new IDs to the same entry and preserves the recorded allocation.
 - **Allocation:** block index `i` owns `[port_base + i*size, +size-1]`; lowest free index
   that is neither registered nor currently listening (`ss -H -ltn`, best effort).
   `DB_NAME = wt_<slug>`, `REDIS_DB = i mod 16` (shared from i >= 16; warned), `REDIS_PREFIX = <slug>:`.
@@ -58,8 +63,11 @@ environment. Existing Rex tools only choose or create worktrees.
     "created_at": 1790000000, "status": "ready" } } }
 ```
 
-`status` is `creating` between reservation and window creation (a crash leaves it behind;
-teardown clears it).
+`status` is `creating` between reservation and window creation. Such an entry
+can survive an interruption and is available for teardown after inspection.
+`registry.json.reopen.<slug>.json` records a reopen in progress. See the
+[recovery procedure](../README.md#pending-reopen-recovery) and
+[implementation notes](solutions/design-patterns/rex-worktree-reopen.md).
 
 ## What was found in the Rex API
 
@@ -85,14 +93,12 @@ Considered and not used:
 
 - **Conductor** exposes a block of 10 ports per workspace; this plugin uses the same block convention. **Portless** gives worktrees named `.localhost` URLs (ports only).
 - **worktrunk** (worktree CLI with hooks), **wt (tokenbooks)**, **Binky**, **devports**, **Portool**, **treehouse**: standalone CLIs that create worktrees and/or allocate ports and databases. None was installed or run; they are known from their public descriptions only. Not used as the base because each owns worktree creation and its own state, and none drives `rex.layout`. Running one under `rex.exec` would add a second source of truth next to Rex. Worktrunk hooks are worth revisiting for hook-based DB setup.
-- **flock(1)** could lock the registry, but Lua file I/O cannot hold it across read-modify-write, so atomic rename plus no-yield sections is used instead.
 - Community Rex plugins were not read. Conventions come from the Rex docs only.
 
 ## Not implemented
 
 These are not features. None of them exist.
 
-- `worktree_open`: re-create the window for a registered worktree after a restart.
 - DB hook: optional `setup`/`teardown` argv per repo to create/drop `DB_NAME`.
 - Ports view following `ports_changed` in a `rex do` watcher (the event is observed but not wired).
 - Registry reconcile: drop entries whose directory and session are gone.

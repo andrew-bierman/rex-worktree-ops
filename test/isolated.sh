@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 if [[ ${1:-} != --fixture ]]; then
-  exec python3 -I "$ROOT/test/isolated-rex.py" bash "$ROOT/test/isolated.sh" --fixture
+  exec python3 -I "$ROOT/test/isolated-rex.py" --restart bash "$ROOT/test/isolated.sh" --fixture
 fi
 if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
       $(command -v rex) != "$HOME/bin/rex" ]]; then
@@ -12,32 +12,61 @@ fi
 
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 base=$(cd "$HOME" && pwd -P)
-export WORKTREE_FIXTURE="$base" WORKTREE_PLUGIN_ROOT="$ROOT"
 repo="$base/repo"
-default_repo="$base/default-repo"
-unmanaged="$base/unmanaged"
 entry="$base/managed/fixture"
+adjacent="$base/managed/adjacent"
 registry="$base/registry/registry.json"
-databases="$base/databases"
+rxw_endpoint="unix://$REX_TEST_SOCKET"
+config_root="$XDG_CONFIG_HOME/rex"
+rxw_init="$config_root/init.lua"
+plugin="$config_root/plugins/rex-worktree-ops"
 
-# Deterministic empty inventory. No fixture listens on a TCP port.
-printf '#!/bin/sh\n[ "$*" = "-H -ltn" ]\n' > "$HOME/bin/ss"
-chmod 700 "$HOME/bin/ss"
-mkdir "$databases"
-for fixture_repo in "$repo" "$default_repo"; do
-  git init -q -b main "$fixture_repo"
-  printf 'fixture\n' > "$fixture_repo/fixture.txt"
-  printf '*.ignored\n' > "$fixture_repo/.gitignore"
-  git -C "$fixture_repo" add fixture.txt .gitignore
-  git -C "$fixture_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
-done
-git -C "$repo" worktree add -q -b unmanaged "$unmanaged" main
-printf 'pre-existing database\n' > "$databases/wt_preexisting"
-printf 'manually owned database\n' > "$databases/wt_default"
+if [[ $REX_TEST_PHASE == prepare ]]; then
+  # Mirror the approved-pin procedure with a local synthetic origin. Main
+  # in this private origin points at the exact candidate selected for proof.
+  pin=$(git -C "$ROOT" rev-parse HEAD)
+  upstream="$base/plugin-origin"
+  git init --bare -q -b main "$upstream"
+  git -C "$upstream" fetch -q --update-shallow "$ROOT" "$pin:refs/heads/main"
+  git clone -q "$upstream" "$plugin"
+  test "$(git -C "$plugin" rev-parse --show-toplevel)" = "$plugin"
+  test "$(git -C "$plugin" remote get-url origin)" = "$upstream"
+  test -z "$(git -C "$plugin" status --porcelain --untracked-files=normal)"
+  git -C "$plugin" fetch -q origin main
+  git -C "$plugin" merge-base --is-ancestor "$pin" FETCH_HEAD
+  git -C "$plugin" checkout -q --detach "$pin"
+  test "$(git -C "$plugin" rev-parse HEAD)" = "$pin"
+  cp "$ROOT/test/isolated_init.lua" "$rxw_init"
+  echo "Verified pinned fixture plugin checkout $pin"
+
+  # No fixture opens a TCP listener.
+  printf '#!/bin/sh\n[ "$*" = "-H -ltn" ]\n' > "$HOME/bin/ss"
+  chmod 700 "$HOME/bin/ss"
+  cat > "$base/record-pane" <<'SH'
+#!/bin/sh
+set -eu
+{
+  pwd -P
+  printf '%s\n' "$PORT" "$PORT_BASE" "$PORT_RANGE_END" "$DB_NAME" \
+    "$REDIS_DB" "$REDIS_PREFIX" "$WORKTREE_SLUG" "$WORKTREE_PATH" "$WORKTREE_BRANCH" "$FIXTURE_ENV"
+} > "$HOME/$WORKTREE_SLUG-$1.env"
+exec sleep 180
+SH
+  git init -q -b main "$repo"
+  printf 'fixture\n' > "$repo/fixture.txt"
+  printf 'ignored.txt\n' > "$repo/.gitignore"
+  git -C "$repo" add fixture.txt .gitignore
+  git -C "$repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
+else
+  old_session=$(cat "$base/old-session")
+  rex session ls --json | jq -e --arg old "$old_session" '.sessions | all(.session_id != $old)' >/dev/null
+fi
 
 origin=
 neighbor=
+background_open=
 cleanup() {
+  if [[ -n "$background_open" ]]; then wait "$background_open" || :; fi
   if [[ -n "$origin" ]]; then rex session kill "$origin" >/dev/null; fi
   if [[ -n "$neighbor" ]]; then rex session kill "$neighbor" >/dev/null; fi
 }
@@ -59,149 +88,204 @@ neighbor_block=$(jq -er '.initial_windows[0].block_ids[0]' <<< "$second")
 run_action() {
   local answer=$1 action=$2
   shift 2
-  WORKTREE_FIXTURE_ANSWER=$answer rex "do" -s "$origin" -b "$origin_block" \
-    "$ROOT/test/isolated_init.lua" --action "$action" "$@"
+  WORKTREE_FIXTURE_ANSWER=$answer rex --autostart=false -S "$rxw_endpoint" \
+    do "$rxw_init" -s "$origin" --action "$action" "$@"
+}
+run_configured() {
+  local session=$1 action=$2
+  shift 2
+  rex --autostart=false -S "$rxw_endpoint" do "$action" -s "$session" --json "$@"
 }
 has_block() {
   rex block ls -s "$1" --json | jq -e --arg id "$2" '.blocks | any(.block_id == $id)' >/dev/null
 }
-refuses_teardown() {
-  local answer=$1 expected=$2 message
+assert_fails() {
+  local expected=$1 message
+  shift
+  if message=$("$@" 2>&1) || ! grep -Fq -- "$expected" <<< "$message"; then
+    printf 'Expected %s, received: %s\n' "$expected" "$message" >&2
+    return 1
+  fi
+}
+assert_open_rejected() {
+  local expected=$1 answer=$2
   shift 2
-  if message=$(run_action "$answer" worktree_teardown slug=fixture "$@" 2>&1); then
-    printf 'Expected teardown refusal, received: %s\n' "$message" >&2
-    return 1
-  fi
-  if ! grep -Fq "$expected" <<< "$message"; then
-    printf 'Unexpected teardown error: %s\n' "$message" >&2
-    return 1
-  fi
+  cp "$registry" "$base/registry-invalid"
+  assert_fails "$expected" run_action "$answer" worktree_open "$@"
+  cmp "$base/registry-invalid" "$registry"
 }
-still_registered() {
-  cmp "$base/initial-registry.json" "$registry"
-  test -f "$entry/.git"
-  test "$(cat "$databases/wt_fixture")" = "$receipt"
-  test "$(cat "$databases/wt_fixture.calls")" = "setup $receipt"
-  local block
-  for block in "${managed_blocks[@]}"; do has_block "$origin" "$block"; done
+stable_fields() {
+  jq -S '.entries | map_values(del(.session_id, .window_id, .blocks))' "$registry"
 }
-pane_database() {
-  local slug=$1 expected=$2 attempt role
-  for ((attempt=0; attempt<50; attempt++)); do
-    if [[ -s "$base/pane.$slug.agent" && -s "$base/pane.$slug.dev" && -s "$base/pane.$slug.tests" ]]; then
-      for role in agent dev tests; do
-        test "$(cat "$base/pane.$slug.$role")" = "$expected"
-      done
-      return 0
-    fi
-    sleep 0.1
+git_snapshot() {
+  git -C "$repo" worktree list --porcelain
+  git -C "$entry" rev-parse HEAD
+  git -C "$entry" symbolic-ref HEAD
+  git --no-optional-locks -C "$entry" status --porcelain --ignored
+  sha256sum "$entry/fixture.txt" "$entry/dirty.txt" "$entry/ignored.txt"
+}
+
+rex config check "$rxw_init" | grep -Fx 'actions: 5' >/dev/null
+
+if [[ $REX_TEST_PHASE == prepare ]]; then
+  mkdir -p "$registry.lock"
+  assert_fails 'registry is busy' run_action single-block worktree_new branch=fixture focus=false
+  test ! -e "$registry"
+  test ! -e "$entry"
+  rmdir "$registry.lock"
+  created=$(run_action single-block worktree_new branch=fixture focus=false)
+  jq -e --arg entry "$entry" '.slug == "fixture" and .path == $entry and .port_base == 20000 and (.blocks | length == 3)' \
+    <<< "$created" >/dev/null
+  echo 'PASS busy creation left its only port block available for a successful retry'
+  run_action unused worktree_new branch=adjacent focus=false >/dev/null
+  for role in agent dev tests; do has_block "$origin" "$(jq -er --arg role "$role" '.blocks[$role]' <<< "$created")"; done
+  git -C "$entry" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm local --allow-empty
+  printf 'tracked edit before restart\n' >> "$entry/fixture.txt"
+  printf 'untracked before restart\n' > "$entry/dirty.txt"
+  printf 'ignored before restart\n' > "$entry/ignored.txt"
+  git_snapshot > "$base/git-before"
+  stable_fields > "$base/stable-before"
+  cp "$registry" "$base/registry-before"
+  printf '%s\n' "$origin" > "$base/old-session"
+  echo 'PASS initial creation registered both worktrees before the restart'
+  exit 0
+fi
+
+cmp "$base/registry-before" "$registry"
+rex actions --json | jq -e '
+  [.actions[] | .name | select(startswith("worktree_"))] | sort ==
+  ["worktree_new", "worktree_open", "worktree_ports", "worktree_preview", "worktree_teardown"]
+' >/dev/null
+adjacent_open=$(run_configured "$neighbor" worktree_open slug=adjacent)
+jq -e --arg sid "$neighbor" '.status == "opened" and .session_id == $sid' <<< "$adjacent_open" >/dev/null
+jq -S '.entries.adjacent' "$registry" > "$base/adjacent-before"
+
+# Wait for a new process to record cwd and the allocation, rather than reading
+# files left by the old server.
+for role in agent dev tests; do rm -f "$base/fixture-$role.env"; done
+opened=$(run_action unused worktree_open slug=fixture)
+window=$(jq -er '.window_id' <<< "$opened")
+jq -e --arg sid "$origin" --arg old "$(jq -er '.entries.fixture.window_id' "$base/registry-before")" '
+  .status == "opened" and .session_id == $sid and .window_id != $old and (.blocks | length == 3)
+' <<< "$opened" >/dev/null
+diff -u "$base/git-before" <(git_snapshot)
+diff -u "$base/stable-before" <(stable_fields)
+{
+  printf '%s\n' "$entry"
+  jq -r '.entries.fixture | .port_base, .port_base, (.port_base + .port_count - 1),
+    .db_name, .redis_db, (.slug + ":"), .slug, .path, .branch, (.slug + "-" + (.port_base | tostring))' "$registry"
+} > "$base/expected.env"
+for role in agent dev tests; do
+  for (( attempt=0; attempt<40; attempt++ )); do
+    if cmp -s "$base/expected.env" "$base/fixture-$role.env"; then break; fi
+    sleep 0.05
   done
-  printf 'Pane %s did not record its database environment\n' "$slug" >&2
-  return 1
+  cmp "$base/expected.env" "$base/fixture-$role.env"
+  id=$(jq -er --arg role "$role" '.blocks[$role]' <<< "$opened")
+  rex block ls -s "$origin" --json | jq -e --arg id "$id" --arg label "wt.fixture.$role" \
+    '.blocks | any(.block_id == $id and .label == $label)' >/dev/null
+done
+echo 'PASS installed headless reopen preserved the checkout, local commit, tracked edit, other files and allocation across restart'
+
+assert_live_result() {
+  jq -e --arg sid "$origin" --arg win "$window" \
+    '.status == "already_open" and .session_id == $sid and .window_id == $win' <<< "$1" >/dev/null
 }
+assert_live_result "$(run_action unused worktree_open slug=fixture)"
+assert_live_result "$(run_configured "$neighbor" worktree_open slug=fixture)"
+rex window ls -s "$origin" --json | jq -e '[.windows[] | select(.label == "wt.fixture")] | length == 1' >/dev/null
+rex window ls -s "$neighbor" --json | jq -e '[.windows[] | select(.label == "wt.fixture")] | length == 0' >/dev/null
+jq -e '.worktrees[0].live | [.agent, .dev, .tests] | all(.status != "unavailable" and .status != null)' \
+  <<< "$(run_action unused worktree_ports slug=fixture interactive=false)" >/dev/null
+echo 'PASS same-session and configured cross-session replay and pane-aware ports used the replacement IDs'
 
-rex config check "$ROOT/test/isolated_init.lua" | grep -Fx 'actions: 4' >/dev/null
-manual=$(run_action unused worktree_new repo="$default_repo" branch=default focus=false)
-jq -e '.database_disposition == "retained"' <<< "$manual" >/dev/null
-pane_database default manual_override
-test ! -e "$databases/wt_default.calls"
-adjacent=$(run_action unused worktree_new branch=adjacent focus=false)
-adjacent_block=$(jq -er '.blocks.agent' <<< "$adjacent")
-pane_database adjacent wt_adjacent
-adjacent_entry=$(jq -ce '.entries.adjacent' "$registry")
-adjacent_receipt=$(cat "$databases/wt_adjacent")
-preexisting=$(run_action unused worktree_new branch=preexisting focus=false)
-jq -e '.database_disposition == "retained"' <<< "$preexisting" >/dev/null
-pane_database preexisting wt_preexisting
-retained=$(run_action unused worktree_teardown slug=preexisting yes=true)
-jq -e '.database_disposition == "retained" and .closed == true' <<< "$retained" >/dev/null
-test "$(cat "$databases/wt_preexisting")" = "pre-existing database"
-grep -q '^setup ' "$databases/wt_preexisting.calls"
-test "$(wc -l < "$databases/wt_preexisting.calls")" -eq 1
-echo 'PASS repository-scoped hooks preserved default and pre-existing databases'
+assert_open_rejected 'no registered worktree' unused slug=Fixture
+cp "$registry" "$base/registry-check"
+for field in window_id path repo branch; do
+  if [[ $field == window_id ]]; then
+    jq 'del(.entries.fixture.window_id)' "$base/registry-check" > "$registry"
+    assert_open_rejected 'incomplete registration' unused slug=fixture
+  else
+    jq --arg field "$field" '.entries.fixture[$field] = "/missing/fixture"' "$base/registry-check" > "$registry"
+    assert_open_rejected 'inspect the registered checkout' unused slug=fixture
+  fi
+done
+ln -s "$base/managed" "$base/managed-alias"
+jq --arg path "$base/managed-alias/fixture" '.entries.fixture.path = $path' "$base/registry-check" > "$registry"
+assert_live_result "$(run_action unused worktree_open slug=fixture)"
+mv "$base/registry-check" "$registry"
+assert_open_rejected 'retryable: cannot confirm' inventory-error slug=fixture
 
-created=$(run_action unused worktree_new branch=fixture focus=false)
-jq -e --arg entry "$entry" '.slug == "fixture" and .path == $entry and .database_disposition == "owned" and (.blocks | length == 3)' \
-  <<< "$created" >/dev/null
-pane_database fixture "$(jq -er '.db_name' <<< "$created")"
-receipt=$(jq -er '.entries.fixture.database_receipt' "$registry")
-managed_blocks=()
-while IFS= read -r block; do
-  managed_blocks+=("$block")
-done < <(jq -er '.blocks | .agent, .dev, .tests' <<< "$created")
-test "${#managed_blocks[@]}" -eq 3
-cp "$registry" "$base/initial-registry.json"
-still_registered
-echo 'PASS setup preserved argv and allocated DB_NAME and completed before pane startup'
+rex window close -s "$origin" "$window" >/dev/null
+moved="$base/managed/moved-fixture"
+git -C "$repo" worktree move "$entry" "$moved"
+ln -s "$moved" "$entry"
+# An inventory error would mask any rejection after the first Rex lookup.
+assert_open_rejected 'the registered checkout is a symlink' inventory-error slug=fixture
+test ! -e "$registry.reopen.fixture.json"
+rm -- "$entry"
+git -C "$repo" worktree move "$moved" "$entry"
+echo 'PASS invalid opens preserved the full registry, and only parent-directory symlinks were accepted'
 
-cancelled=$(run_action cancel worktree_teardown slug=fixture)
+cp "$registry" "$base/before-retries"
+assert_fails 'replacement closed' run_action malformed-window worktree_open slug=fixture
+cmp "$base/before-retries" "$registry"
+test ! -e "$registry.reopen.fixture.json"
+assert_fails 'needs inspection' run_action ambiguous-window worktree_open slug=fixture
+assert_fails 'unresolved outcome' run_action unused worktree_open slug=fixture
+assert_fails 'teardown is blocked' run_action unused worktree_teardown slug=fixture yes=true
+# The injected response was lost before this fixture issued a Rex call.
+# Confirm absence in the private destination before clearing the fixture marker.
+rex window ls -s "$origin" --json | jq -e 'all(.windows[]; .label != "wt.fixture")' >/dev/null
+jq -e --arg sid "$origin" '.slug == "fixture" and .session_id == $sid and (.window_id | not)' \
+  "$registry.reopen.fixture.json" >/dev/null
+rm -- "$registry.reopen.fixture.json"
+
+run_action pause-window worktree_open slug=fixture > "$base/raced-open" &
+background_open=$!
+for (( attempt=0; attempt<40; attempt++ )); do
+  if [[ -f "$base/reopen-in-flight" ]]; then break; fi
+  sleep 0.05
+done
+test -f "$base/reopen-in-flight"
+assert_fails 'registry is busy' run_configured "$neighbor" worktree_open slug=fixture
+assert_fails 'registry is busy' run_action unused worktree_teardown slug=fixture yes=true
+wait "$background_open"
+background_open=
+reopened=$(cat "$base/raced-open")
+window=$(jq -er '.window_id' <<< "$reopened")
+jq -e --arg sid "$origin" '.status == "opened" and .session_id == $sid' <<< "$reopened" >/dev/null
+test "$(jq -er '.entries.fixture.window_id' "$registry")" = "$window"
+echo 'PASS manual close, uncertainty, compensation and concurrent reopen/teardown protected the registry'
+
+git -C "$entry" restore -- fixture.txt
+cp "$registry" "$base/before-teardown"
+assert_fails 'changed or untracked' run_action unused worktree_teardown slug=fixture yes=true
+rm "$entry/dirty.txt"
+assert_fails 'unpushed work' run_action unused worktree_teardown slug=fixture yes=true
+git -C "$repo" merge -q --ff-only fixture
+assert_fails 'gitignored path' run_action unused worktree_teardown slug=fixture yes=true
+
+cancelled=$(run_action cancel worktree_teardown slug=fixture discard_ignored=true)
 jq -e '.cancelled == true' <<< "$cancelled" >/dev/null
 test "$(cat "$base/prompt")" = cancel
-still_registered
-echo 'PASS picker cancellation preserved worktree, allocation and pane'
-
-printf 'dirty\n' > "$entry/dirty.txt"
-refuses_teardown unused 'refusing: fixture has 1 changed or untracked path(s)' yes=true
-still_registered
-test -f "$entry/dirty.txt"
-rm "$entry/dirty.txt"
-echo 'PASS explicit teardown refused a dirty worktree'
-
-refuses_teardown dirty-on-confirm 'refusing: fixture has 1 changed or untracked path(s)'
+assert_fails 'changed or untracked' run_action dirty-on-confirm worktree_teardown slug=fixture discard_ignored=true
 test "$(cat "$base/prompt")" = dirty-on-confirm
-still_registered
-test -f "$entry/dirty.txt"
+cmp "$base/before-teardown" "$registry"
+test -f "$entry/ignored.txt"
 rm "$entry/dirty.txt"
-echo 'PASS teardown refused a worktree dirtied while confirmation was open'
-
-initial_head=$(git -C "$entry" rev-parse HEAD)
-git -C "$entry" -c user.name=fixture -c user.email=fixture@example.invalid commit --allow-empty -qm unpushed
-refuses_teardown unused 'has unpushed work' yes=true
-still_registered
-git -C "$entry" reset --hard "$initial_head" >/dev/null
-printf 'consent required\n' > "$entry/keep.ignored"
-refuses_teardown unused 'has 1 gitignored path(s)' yes=true
-still_registered
-test -f "$entry/keep.ignored"
-echo 'PASS unpushed and ignored-file refusals preserved the owned database'
-
-touch "$base/fail.wt_fixture"
-refuses_teardown unused 'database teardown hook failed' yes=true discard_ignored=true
-test ! -e "$entry"
-test "$(cat "$databases/wt_fixture")" = "$receipt"
-jq -e --arg receipt "$receipt" '
-  .entries.fixture | .phase == "git_removed" and .database_receipt == $receipt
-  and .operation_token == null and .discarded_ignored == 1
-' "$registry" >/dev/null
-for block in "${managed_blocks[@]}"; do has_block "$origin" "$block"; done
-
 removed=$(run_action unused worktree_teardown slug=fixture yes=true discard_ignored=true)
-jq -e '.slug == "fixture" and .closed == true and .freed.db_name == "wt_fixture"
-  and .database_disposition == "dropped" and .discarded_ignored == 1' \
+jq -e '.slug == "fixture" and .closed == true and .freed.db_name == "wt_fixture" and .discarded_ignored == 1' \
   <<< "$removed" >/dev/null
-test ! -e "$databases/wt_fixture"
-printf 'setup %s\nteardown %s\nteardown %s\n' "$receipt" "$receipt" "$receipt" |
-  diff -u - "$databases/wt_fixture.calls"
-jq -e '.entries.fixture == null' "$registry" >/dev/null
-test "$(jq -ce '.entries.adjacent' "$registry")" = "$adjacent_entry"
-test -f "$base/managed/adjacent/.git"
-test "$(cat "$databases/wt_adjacent")" = "$adjacent_receipt"
-test "$(cat "$databases/wt_adjacent.calls")" = "setup $adjacent_receipt"
-has_block "$origin" "$adjacent_block"
+test ! -e "$entry"
+jq -e '.entries | keys == ["adjacent"]' "$registry" >/dev/null
+diff -u "$base/adjacent-before" <(jq -S '.entries.adjacent' "$registry")
 git -C "$repo" show-ref --quiet --verify refs/heads/fixture
-remaining=$(rex block ls -s "$origin" --json)
-for block in "${managed_blocks[@]}"; do
-  jq -e --arg id "$block" '.blocks | all(.block_id != $id)' <<< "$remaining" >/dev/null
+for role in agent dev tests; do
+  if has_block "$origin" "$(jq -er --arg role "$role" '.blocks[$role]' <<< "$reopened")"; then exit 1; fi
+  has_block "$neighbor" "$(jq -er --arg role "$role" '.blocks[$role]' <<< "$adjacent_open")"
 done
 has_block "$origin" "$origin_block"
 has_block "$neighbor" "$neighbor_block"
-git -C "$repo" worktree list --porcelain | grep -Fxq "worktree $unmanaged"
-test "$(cat "$unmanaged/fixture.txt")" = fixture
-echo 'PASS explicit ignored-file consent and retry removed only the selected ownership receipt and window'
-
-run_action unused worktree_teardown slug=adjacent yes=true >/dev/null
-run_action unused worktree_teardown slug=default yes=true >/dev/null
-test "$(cat "$databases/wt_default")" = "manually owned database"
-test "$(cat "$databases/wt_preexisting")" = "pre-existing database"
-test ! -e "$databases/wt_default.calls"
-jq -e '.entries | length == 0' "$registry" >/dev/null
+test "$(cat "$adjacent/fixture.txt")" = fixture
+echo 'PASS protected teardown refused dirty, unpushed and ignored work and preserved the adjacent fixture'

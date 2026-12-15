@@ -39,7 +39,7 @@ function M.env_list(cfg, e)
   }
   for k, v in pairs(cfg.env or {}) do env[k] = expand(tostring(v), vars) end
   local hooks = config.database_hooks_for(cfg, e.repo)
-  if hooks and hooks.setup then env.DB_NAME = e.db_name end
+  if e.database_setup or (hooks and hooks.setup) then env.DB_NAME = e.db_name end
   local list = {}
   for k, v in pairs(env) do list[#list + 1] = k .. "=" .. tostring(v) end
   table.sort(list)
