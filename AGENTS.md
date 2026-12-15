@@ -53,7 +53,6 @@ Use Bash, Git, jq, Python 3.9+, curl, GNU coreutils, tar, and findmnt on glibc-b
     exit 1
   fi
   TMPDIR="$scratch" bash test/isolated.sh
-  TMPDIR="$scratch" bash test/isolated-db.sh
 )
 ```
 

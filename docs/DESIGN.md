@@ -34,10 +34,13 @@ environment. Existing Rex tools only choose or create worktrees.
   `--no-open`. `rex.sleep` does not exist in config actions, so polling uses the handle's `h:wait(0.3)`.
   No forward ids are stored: forwards are matched by port block, which also lets teardown close them.
 - **Teardown order:** safety checks (dirty, unpushed, gitignored files), confirm, the same
-  checks again, `git worktree remove` (no `--force`), free the allocation, close forwards,
+  checks again, `git worktree remove` (no `--force`), owned database cleanup, release the allocation, close forwards,
   `session.close_window` last. If git refuses, panes and allocation are untouched; closing the
   window last also means a teardown run from inside that window has already cleaned the
-  registry if it dies with its pane. Branches and databases are never deleted.
+  registry if it dies with its pane. Branches are kept. Database teardown
+  requires an opted-in repository, unchanged command and a matching ownership receipt.
+  Reopen checks the Git marker and preserves the receipt without repeating setup.
+  [Hook contract](../README.md#per-repository-database-hooks)
 - **Unpushed check:** `rev-list --count @{u}..HEAD`; exit 128 (no upstream) counts as
   unpushed unless the worktree's HEAD commit is an ancestor of `entry.base` (stored at
   creation), tested in the main repo. The base never falls back to the literal `HEAD`;
@@ -99,7 +102,6 @@ Considered and not used:
 
 These are not features. None of them exist.
 
-- DB hook: optional `setup`/`teardown` argv per repo to create/drop `DB_NAME`.
 - Ports view following `ports_changed` in a `rex do` watcher (the event is observed but not wired).
 - Registry reconcile: drop entries whose directory and session are gone.
 - Verify the prompt flows and a real `init.lua` install on a connected app.
