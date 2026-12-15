@@ -14,6 +14,9 @@ concurrency:
 
 jobs:
   check:
+    outputs:
+      unit: ${{ steps.unit.outcome }}
+      e2e: ${{ steps.e2e.outcome }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +32,7 @@ jobs:
           bash -n test/install.sh
           bash -n install.sh
       - name: LuaJIT syntax and unit tests
+        id: unit
         run: |
           for f in init.lua lua/rex_worktree_ops/*.lua test/*.lua; do
             luajit -bl "$f" /dev/null
@@ -44,6 +48,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Isolated Rex lifecycle fixture
+        id: e2e
         shell: bash
         env:
           EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || github.event.pull_request.head.sha }}
@@ -102,3 +107,17 @@ jobs:
             exit 1
           fi
           TMPDIR="$scratch" scripts/e2e
+
+  factory-proof:
+    if: always()
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require passing unit and E2E steps
+        env:
+          RESULT: ${{ needs.check.result }}
+          UNIT: ${{ needs.check.outputs.unit }}
+          E2E: ${{ needs.check.outputs.e2e }}
+        run: test "$RESULT/$UNIT/$E2E" = success/success/success
