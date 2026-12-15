@@ -806,10 +806,16 @@ function M.teardown(cfg)
       end
       local effect, effect_err = database_effect(cfg, entry)
       if not effect then fail(lifecycle_error(entry, "preflight", "unchanged", effect_err)) end
-      local ok, exists, ignored = pcall(check_worktree, cfg, entry, args)
-      if not ok then fail(lifecycle_error(entry, "preflight", effect, exists)) end
+      local function preflight(phase)
+        local ok, exists, ignored = pcall(check_worktree, cfg, entry, args)
+        if not ok then fail(lifecycle_error(entry, phase, effect, exists)) end
+        return exists, ignored
+      end
 
+      local confirmed
       if not args.yes then
+        local ignored
+        confirmed, ignored = preflight("preflight")
         local db_text = ", release database allocation " .. entry.db_name .. " (keep database)"
         if effect == "drop" then db_text = ", drop owned database " .. entry.db_name end
         if effect == "dropped" then db_text = ", release allocation for removed database " .. entry.db_name end
@@ -826,6 +832,10 @@ function M.teardown(cfg)
         local pending, pending_err = registry.pending(cfg, entry.slug)
         if pending or pending_err then
           pending_recovery(entry.slug, pending_err or "teardown is blocked until the prior attempt is resolved")
+        end
+        local exists = preflight(args.yes and "preflight" or "recheck")
+        if confirmed ~= nil and confirmed ~= exists then
+          fail("worktree state changed during confirmation. Start teardown again.")
         end
         local legacy_id = entry.registration_id or assert(registry.new_id())
         local claimed, claim_err = registry.claim(cfg, entry, legacy_id, assert(registry.new_id()))
