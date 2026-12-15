@@ -27,7 +27,7 @@ if [[ $REX_TEST_PHASE == prepare ]]; then
   pin=$(git -C "$ROOT" rev-parse HEAD)
   upstream="$base/plugin-origin"
   git init --bare -q -b main "$upstream"
-  git -C "$upstream" fetch -q "$ROOT" "$pin:refs/heads/main"
+  git -C "$upstream" fetch -q --update-shallow "$ROOT" "$pin:refs/heads/main"
   git clone -q "$upstream" "$plugin"
   test "$(git -C "$plugin" rev-parse --show-toplevel)" = "$plugin"
   test "$(git -C "$plugin" remote get-url origin)" = "$upstream"
