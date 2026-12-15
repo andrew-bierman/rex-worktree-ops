@@ -6,6 +6,7 @@ local wt = dofile(plugin .. "/init.lua")
 rex.ui.pick = function(spec)
   assert(spec.title == "Remove fixture?")
   assert(spec.items[1].id == "no" and spec.items[2].id == "yes")
+  assert(spec.items[2].title:find("drop owned database wt_fixture", 1, true))
   local prompt = assert(io.open(fixture .. "/prompt", "w"))
   assert(prompt:write(answer))
   assert(prompt:close())
@@ -17,14 +18,32 @@ rex.ui.pick = function(spec)
   return "yes"
 end
 
+local db = plugin .. "/test/isolated-db-fixture.sh"
+local function pane_command(role)
+  return { "sh", "-eu", "-c", [[
+    if [ "$WORKTREE_SLUG" != default ]; then
+      test -f "$1/databases/$DB_NAME"
+    fi
+    printf '%s\n' "$DB_NAME" > "$1/pane.$WORKTREE_SLUG.$2"
+    exec sleep 180
+  ]], "fixture-pane", fixture, role }
+end
+
 wt.setup{
   repos = { fixture .. "/repo" },
   base_ref = "main",
   data_dir = fixture .. "/registry",
   worktree_root = fixture .. "/managed",
+  env = { DB_NAME = "manual_override" },
+  database_hooks = {
+    [fixture .. "/repo"] = {
+      setup = { "bash", db, "setup", "literal space", "", "$HOME; $(false) *" },
+      teardown = { "bash", db, "teardown", "literal space", "", "$HOME; $(false) *" },
+    },
+  },
   commands = {
-    agent = { "sleep", "180" },
-    dev = { "sleep", "180" },
-    tests = { "sleep", "180" },
+    agent = pane_command("agent"),
+    dev = pane_command("dev"),
+    tests = pane_command("tests"),
   },
 }

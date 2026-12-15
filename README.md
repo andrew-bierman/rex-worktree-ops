@@ -88,7 +88,7 @@ Run an action from the palette, a key binding, or `rex do FILE --action NAME k=v
 
 The repo comes from `repo=`, else the pane's working directory, else `repos` in the config. The pane's directory is known only if its shell reports it (OSC 7). Without that, the action falls through to `repos`.
 
-Teardown refuses when the worktree is dirty (untracked files count), has unpushed commits, or holds gitignored files such as `.env.local` or SQLite files that `git worktree remove` would silently delete. A branch with no upstream counts as unpushed unless its commit is contained in the base recorded at creation. After confirming, it re-runs the checks, runs `git worktree remove` (never `--force`), frees the allocation, closes forwards, and closes the window last. If git refuses, panes and allocation are untouched. The branch and the database are kept.
+Teardown refuses when the worktree is dirty (untracked files count), has unpushed commits, or holds gitignored files such as `.env.local` or SQLite files that `git worktree remove` would silently delete. A branch with no upstream counts as unpushed unless its commit is contained in the base recorded at creation. After confirming, it re-runs the checks and runs plain `git worktree remove`. It then runs any eligible database teardown hook, frees the allocation, closes forwards, and closes the window last. If Git refuses, the database, panes and allocation are preserved. The branch is kept.
 
 Headless runs need all arguments supplied explicitly. Without a connected app, Rex `0.1.0-preview.22` reports `cannot show prompt (unsupported)` for the teardown prompt and leaves the worktree in place. Pass `yes=true` only when you intend to remove the worktree, and use `interactive=false` with `worktree_ports` to return the list without opening the palette.
 
@@ -107,18 +107,38 @@ All keys are optional.
 | `worktree_root` | `<repo>-worktrees` | Worktrees go in `<root>/<slug>`. |
 | `base_ref` | origin/HEAD, else main, else master | Where new branches start. With none of these, `worktree_new` fails and asks for `base_ref` (or `base=`). It never falls back to `HEAD`. |
 | `repos` | `{}` | Repos offered when the pane is not in a git repo. |
+| `database_hooks` | `{}` | Optional database setup and teardown argv, keyed by the absolute main repository path. |
 | `commands` | all `nil` | argv per pane role (`agent`, `dev`, `tests`). `nil` is a shell. |
 | `env` | `{}` | Extra env vars. Values may use `{slug} {port_base} {db_name} {redis_db}`. |
 | `label_prefix` | `wt` | Pane labels are `<prefix>.<slug>.<role>`. |
 | `opener` | `{ "xdg-open" }` | argv that opens the preview URL. |
-| `git_timeout` | `8` | Seconds per git call. A per-call bound, not a total. |
-| `stale_creating_seconds` | `600` | `worktree_new` reaps `creating` registry entries older than this whose worktree directory never appeared. |
+| `git_timeout` | `8` | Timeout in seconds for each Git call or database hook. |
+| `stale_creating_seconds` | `600` | Age at which `worktree_new` can reap unclaimed, manual-database `creating` entries whose worktree directory never appeared. |
 
 Variables injected into the three initial panes: `PORT_BASE`, `PORT` (same as the base), `PORT_RANGE_END`, `DB_NAME` (`wt_<slug>`), `REDIS_DB` (block index mod 16), `REDIS_PREFIX` (`<slug>:`), `WORKTREE_SLUG`, `WORKTREE_PATH`, `WORKTREE_BRANCH`, plus your `env`.
 
 To use them in a command, go through a shell: `{ "sh", "-c", 'exec cmd --port "$PORT"' }`.
 
-The plugin names a database. It does not create or drop it. Wire `DB_NAME` into your own migrate or setup script. Teardown leaves the database, so a new worktree for the same branch name reuses the old one. Drop it yourself if it may be stale.
+### Per-repository database hooks
+
+By default, create and drop databases yourself using the pane's `DB_NAME`. Teardown preserves existing databases and frees the name for reuse. To opt in, add this option to `setup{}` with the absolute path of the main repository and a helper available after the worktree is removed.
+
+```lua
+database_hooks = {
+  ["/home/me/src/example"] = {
+    setup = { "/home/me/bin/worktree-db", "create", "--profile", "local dev" },
+    teardown = { "/home/me/bin/worktree-db", "drop", "--profile", "local dev" },
+  },
+},
+```
+
+Hooks run in the main repository with the configured argv and the `git_timeout` limit. Each array element is one argument. Setup runs after Git creates the worktree and before panes start. Both hooks receive `DB_NAME`, `WORKTREE_PATH`, `WORKTREE_REPO`, and `WORKTREE_DB_OWNER` (a unique registration ID). When setup is configured, the allocated `DB_NAME` also takes precedence over an `env.DB_NAME` override in the initial panes.
+
+On success, setup prints a single JSON object. Return `{"status":"created","receipt":"opaque-value"}` only when the helper created and marked the exact database for this registration. Use a non-secret receipt that binds the backend, resource and owner. Return `{"status":"unowned"}` for a database whose ownership was never established, including a pre-existing database. Unowned and legacy databases stay under manual management. Setup alone is supported, with manual cleanup.
+
+Teardown requires a saved ownership receipt and an unchanged teardown argv from registration. The confirmation identifies the owned database to drop. `yes=true` skips the prompt, and `discard_ignored=true` separately consents to deleting ignored files. After Git removal, the hook receives the saved receipt in `WORKTREE_DB_RECEIPT`. It must verify the exact resource and owner as part of the deletion operation, preserve any replacement, and succeed if it verifies the original resource is already absent.
+
+A hook failure fails the action. See the [database hook recovery procedure](docs/RELEASING.md#recover-database-hook-actions) to retry an owned cleanup or recover an interrupted operation.
 
 ## How it works
 
@@ -131,7 +151,7 @@ What is not enforced, and what has not been tested.
 - Only the three initial panes get the variables. A pane opened later, or after a Rex restart, has none. A shell rc file can override them. All three roles share the same `PORT` (= `PORT_BASE`). Rex has no session-level env or hook that would fix this.
 - Ports are reserved, not enforced. A process can still bind elsewhere; `worktree_ports` flags it. The allocator uses `ss` on Linux and cannot see UDP or ports not yet bound. Blocks inside the kernel's ephemeral range can be taken by any outgoing connection, hence the default of 20000 and the warning.
 - `REDIS_DB` is the block index mod 16. From the 17th concurrent worktree on it is shared with an earlier one. `worktree_new` returns a warning, and isolation then rests on `REDIS_PREFIX`, which many clients ignore.
-- `git_timeout` is per call. `worktree_new` chains several git calls, `rex.exec` calls and `new_window`, so nothing bounds the total. The documented 30 second limit for config actions is not enforced by `rex do` and is untested. If it kicks in mid-way, a registry entry stays `creating` with a possibly half-made worktree. `worktree_teardown` clears such entries, and errors inside the action release the reservation.
+- `git_timeout` applies to individual calls. The documented 30-second limit for config actions is untested. An interruption can leave a `creating` entry that requires the [recovery procedure](docs/RELEASING.md#recover-database-hook-actions).
 - The registry has no file locking (Lua has none). Writes are atomic renames and never yield between read and write. Two Rex servers sharing one data dir could still race.
 - Restarting Rex or closing a window by hand leaves a registry entry. `worktree_teardown` handles it. There is no action to re-open the window.
 - `pr-N` branches are read-only fetches of the PR head, not tracking the contributor's fork. Re-running `worktree_new` for a PR force-updates a kept `pr-N` (the old tip stays in the reflog). It refuses if `pr-N` is checked out in another worktree. A clean, review-only PR checkout can be torn down. Any new local commit blocks teardown.
