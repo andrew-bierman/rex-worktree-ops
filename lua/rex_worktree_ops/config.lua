@@ -37,6 +37,8 @@ M.defaults = {
   base_ref = nil,
   -- Repositories offered when the current pane is not inside a git repo.
   repos = {},
+  -- Optional setup and teardown argv keyed by the absolute main repo path.
+  database_hooks = {},
   -- argv per pane role; nil means an interactive shell. Wrapped in `env K=V`.
   -- Use { "sh", "-c", "exec npm run dev -- --port \"$PORT\"" } to read the env.
   commands = { agent = nil, dev = nil, tests = nil },
@@ -75,7 +77,56 @@ function M.ephemeral_warning(cfg)
     .. " (EADDRINUSE). Lower port_base or set it above %d."):format(first, last, lo, hi, hi)
 end
 
--- Returns a new table: defaults overlaid with opts (one level deep for tables).
+local function copy_hook_argv(argv, field)
+  local message = "rex-worktree-ops: database_hooks " .. field
+    .. " must be a dense string argv array with a nonempty executable and no NUL bytes"
+  if type(argv) ~= "table" or type(argv[1]) ~= "string" or argv[1] == "" then
+    error(message, 3)
+  end
+  local length = #argv
+  local copy, count = {}, 0
+  for index, value in pairs(argv) do
+    if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > length
+      or type(value) ~= "string" or value:find("%z") then
+      error(message, 3)
+    end
+    copy[index] = value
+    count = count + 1
+  end
+  if count ~= length then error(message, 3) end
+  return copy
+end
+
+local function copy_database_hooks(hooks)
+  if type(hooks) ~= "table" then
+    error("rex-worktree-ops: database_hooks must be a table", 3)
+  end
+  local copy = {}
+  for repo, commands in pairs(hooks) do
+    if type(repo) ~= "string" or repo:sub(1, 1) ~= "/" or repo:find("%z") then
+      error("rex-worktree-ops: database_hooks keys must be absolute main repository paths", 3)
+    end
+    if type(commands) ~= "table" then
+      error("rex-worktree-ops: database_hooks entries must be tables", 3)
+    end
+    local entry = {}
+    for field, argv in pairs(commands) do
+      if field ~= "setup" and field ~= "teardown" then
+        error("rex-worktree-ops: database_hooks entries accept only setup and teardown", 3)
+      end
+      entry[field] = copy_hook_argv(argv, field)
+    end
+    copy[repo] = entry
+  end
+  return copy
+end
+
+-- The caller supplies the main repository path returned by git.main_repo.
+function M.database_hooks_for(cfg, repo)
+  return (cfg.database_hooks or {})[repo]
+end
+
+-- Returns a new table: defaults overlaid with opts and copied database hooks.
 function M.resolve(opts)
   local cfg = {}
   for k, v in pairs(M.defaults) do cfg[k] = v end
@@ -83,7 +134,8 @@ function M.resolve(opts)
     if M.defaults[k] == nil and k ~= "data_dir" and k ~= "worktree_root" and k ~= "base_ref" and k ~= "rex_bin" then
       error("rex-worktree-ops: unknown option '" .. tostring(k) .. "'", 3)
     end
-    if type(v) == "table" and type(M.defaults[k]) == "table" and k ~= "repos" and k ~= "opener" then
+    if type(v) == "table" and type(M.defaults[k]) == "table"
+      and k ~= "repos" and k ~= "opener" and k ~= "database_hooks" then
       local merged = {}
       for kk, vv in pairs(M.defaults[k]) do merged[kk] = vv end
       for kk, vv in pairs(v) do merged[kk] = vv end
@@ -92,6 +144,7 @@ function M.resolve(opts)
       cfg[k] = v
     end
   end
+  cfg.database_hooks = copy_database_hooks(cfg.database_hooks)
   cfg.data_dir = cfg.data_dir or (data_home() .. "/rex-worktree-ops")
   cfg.registry_path = cfg.data_dir .. "/registry.json"
   return cfg
