@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export TMPDIR="${TMPDIR:-$HOME/.cache/rex-e2e}"
+mkdir -p "$TMPDIR"
+rex version
+bash test/isolated.sh

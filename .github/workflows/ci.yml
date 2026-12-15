@@ -101,4 +101,4 @@ jobs:
             echo "PATH did not select the provisioned rex" >&2
             exit 1
           fi
-          TMPDIR="$scratch" bash test/isolated.sh
+          TMPDIR="$scratch" scripts/e2e
