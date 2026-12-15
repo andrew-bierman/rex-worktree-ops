@@ -238,8 +238,9 @@ function M.new(cfg)
       local disposition = managed and "setup pending" or "retained"
       local ran, r = pcall(git.add_worktree, cfg, repo, entry.path, branch, mode, base)
       if not ran or not r or not r.ok then
-        if ran and r and git.definite_refusal(r) and registry.path_absent(entry.path)
-          and (not managed or git.check_removed(cfg, repo, entry.path)) then
+        if ran and r and git.definite_refusal(r)
+          and (not managed or registry.path_absent(entry.path))
+          and git.check_removed(cfg, repo, entry.path) then
           update_entry(cfg, entry, "git_add", disposition, release_entry)
           fail(lifecycle_error(entry, "git_add", disposition, "git worktree add failed: " .. r.stderr))
         end
@@ -275,8 +276,7 @@ function M.new(cfg)
         return current
       end)
 
-      -- A definitive pane failure leaves a confirmed registration available
-      -- for teardown. An interrupted call leaves its operation claim intact.
+      -- An interrupted call leaves its operation claim intact.
       local opened, w, err = pcall(function()
         return rex.session.new_window{
           session_id = sid, window_label = cfg.label_prefix .. "." .. slug,
@@ -288,9 +288,24 @@ function M.new(cfg)
           "window startup was interrupted. Inspect the window and saved registration before recovery."))
       end
       if not w then
+        local detail = "could not open the window: " .. tostring(err)
+        if not managed then
+          check_claim(cfg, entry, "panes", disposition)
+          local removed, result = pcall(git.remove_worktree, cfg, repo, entry.path)
+          if removed and result and result.ok then
+            update_entry(cfg, entry, "panes", disposition, release_entry)
+            fail(lifecycle_error(entry, "panes", disposition, detail))
+          end
+          if removed and result and git.definite_refusal(result) then
+            update_entry(cfg, entry, "panes", disposition, clear_claim)
+            fail(lifecycle_error(entry, "panes", disposition,
+              detail .. ". Git refused rollback: " .. result.stderr .. ". Run worktree_teardown after resolving it."))
+          end
+          fail(lifecycle_error(entry, "panes", disposition, detail
+            .. ". Git rollback is uncertain. See recovery in docs/RELEASING.md."))
+        end
         update_entry(cfg, entry, "panes", disposition, clear_claim)
-        fail(lifecycle_error(entry, "panes", disposition, "could not open the window: " .. tostring(err)
-          .. ". Run worktree_teardown for this registration."))
+        fail(lifecycle_error(entry, "panes", disposition, detail .. ". Run worktree_teardown for this registration."))
       end
       entry = update_entry(cfg, entry, "panes", disposition, function(current)
         for i, role in ipairs(panes.ROLES) do current.blocks[role] = w.block_ids[i] end
@@ -362,7 +377,7 @@ function M.ports(cfg)
           rows[#rows + 1] = row
           items[#items + 1] = {
             id = e.slug, title = e.slug, icon = "server",
-            subtitle = e.status == "creating" and "creating (incomplete or stale; worktree_teardown clears it)"
+            subtitle = e.status == "creating" and "creating (incomplete; see recovery in docs/RELEASING.md)"
               or (#parts > 0 and table.concat(parts, "  ") or "nothing listening"),
             detail = e.port_base .. "-" .. row.port_range_end
               .. (#outside > 0 and " (outside block: " .. table.concat(outside, ",") .. ")" or ""),
@@ -498,11 +513,12 @@ local function database_effect(cfg, entry)
     return nil, "ownership evidence is incomplete. Verify the saved registration and recover manually"
   end
   if not entry.teardown_argv then return "retained" end
+  if entry.phase == "database_finished" then return "dropped" end
   local hooks = config.database_hooks_for(cfg, entry.repo)
   if not hooks or not hooks.teardown or not registry.same(entry.teardown_argv, hooks.teardown) then
     return nil, "database teardown command changed. Restore the saved command before retrying"
   end
-  return entry.phase == "database_finished" and "dropped" or "drop"
+  return "drop"
 end
 
 local function check_removed(cfg, entry)

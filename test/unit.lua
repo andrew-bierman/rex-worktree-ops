@@ -461,6 +461,7 @@ local function lifecycle(run)
           event("list forwards")
           local entry = f.entry()
           assert(entry.operation_token and entry.phase == "database_finished")
+          if f.forward_list_call then return f.forward_list_call() end
           return success(encode({ forwards = {
             { block_id = "mine", connect = "localhost:20000" },
             { block_id = "neighbor", connect = "localhost:20010" },
@@ -656,6 +657,45 @@ test("Git refusals and uncertain Git outcomes prevent database teardown", functi
   end
 end)
 
+test("default Git-add refusal at an unrelated occupied path releases the allocation", function()
+  lifecycle(function(f)
+    f.cfg.database_hooks = {}
+    f.files[f.path] = "unrelated directory"
+    f.add_call = function()
+      return { ok = false, code = 128, stderr = "path already exists" }
+    end
+    expect_error("path already exists", f.create)
+    assert(not f.entry() and f.files[f.path] == "unrelated directory")
+    assert(table.concat(f.events, ",") == "git add")
+  end)
+end)
+
+test("default pane refusal rolls back Git or preserves a recoverable registration", function()
+  for _, rollback in ipairs({ "success", "refused", "uncertain" }) do
+    lifecycle(function(f)
+      f.cfg.database_hooks = {}
+      f.neighbor()
+      f.pane_call = function() return nil, "fixture pane refusal" end
+      if rollback ~= "success" then
+        f.remove_call = function()
+          return { ok = false, code = 128, timed_out = rollback == "uncertain", stderr = "git refused" }
+        end
+      end
+      local message = rollback == "success" and "fixture pane refusal"
+        or rollback == "refused" and "Run worktree_teardown" or "docs/RELEASING.md"
+      expect_error(message, f.create)
+      assert(table.concat(f.events, ",") == "git add,panes,git remove")
+      assert(f.data().entries.adjacent)
+      if rollback == "success" then
+        assert(not f.entry() and not f.files[f.path])
+      else
+        local entry = assert(f.entry())
+        assert(f.files[f.path] and (entry.operation_token ~= nil) == (rollback == "uncertain"))
+      end
+    end)
+  end
+end)
+
 test("backend owner mismatch and timeout retain the original receipt and allocation", function()
   for _, interrupted in ipairs({ false, true }) do
     lifecycle(function(f)
@@ -710,6 +750,23 @@ test("setup interruption and pane failure preserve their respective ownership ev
     expect_error("phase panes", f.create)
     assert(f.entry().database_receipt == f.receipt and not f.entry().operation_token)
     assert(f.remove().database_disposition == "dropped")
+  end)
+end)
+
+test("a saved database drop resumes final cleanup after the hook is removed", function()
+  lifecycle(function(f)
+    f.neighbor()
+    f.create()
+    f.forward_list_call = function() error("fixture interruption after saved drop", 0) end
+    expect_error("fixture interruption after saved drop", f.remove)
+    assert(f.entry().phase == "database_finished" and f.entry().operation_token and not f.db_owner)
+    f.restore_claim()
+    f.forward_list_call, f.cfg.database_hooks = nil, {}
+    local result = f.remove()
+    assert(result.database_disposition == "dropped" and result.closed and result.freed.db_name == "wt_topic")
+    assert(f.data().entries.adjacent and not f.entry())
+    assert(table.concat(f.events, ",") ==
+      "git add,setup,panes,git remove,teardown,list forwards,list forwards,close forwards,close window")
   end)
 end)
 
