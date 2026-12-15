@@ -23,6 +23,45 @@ function M.main_repo(cfg, dir)
   return (r.stdout:gsub("/%.git/?$", ""))
 end
 
+-- Validate a registered linked checkout without touching its index or files.
+function M.validate_registered(cfg, entry)
+  local leaf = entry.path:gsub("/+$", "")
+  local link, err = rex.exec({ "test", "-L", leaf }, { timeout = cfg.git_timeout })
+  if not link or (not link.ok and link.code ~= 1) then
+    local detail = err or (link and link.stderr) or "test did not run"
+    return nil, "cannot inspect the registered checkout path: " .. detail
+  end
+  if link.ok then return nil, "the registered checkout is a symlink" end
+
+  local top = git(cfg, entry.path, { "rev-parse", "--show-prefix", "--show-toplevel" })
+  if not top.ok then return nil, "cannot access the registered checkout: " .. top.stderr end
+  local root = top.stdout:match("^\n(/.+)$")
+  if not root then return nil, "the registered checkout path must be a Git worktree root" end
+
+  local common_args = { "rev-parse", "--path-format=absolute", "--git-common-dir" }
+  local checkout = git(cfg, entry.path, common_args)
+  local repo = git(cfg, entry.repo, common_args)
+  if not checkout.ok or not repo.ok or checkout.stdout ~= repo.stdout then
+    return nil, "the registered checkout does not belong to the recorded repository"
+  end
+
+  local list = git(cfg, entry.repo, { "worktree", "list", "--porcelain", "-z" })
+  if not list.ok then return nil, "cannot read the Git worktree inventory: " .. list.stderr end
+  local main, found = true, false
+  for field in list.stdout:gmatch("([^%z]*)%z") do
+    if field == "" then
+      if found then break end
+      main = false
+    elseif field:sub(1, 9) == "worktree " then
+      found = field:sub(10) == root
+      if found and main then return nil, "the registered checkout is the main Git worktree" end
+    elseif found and field == "branch refs/heads/" .. entry.branch then
+      return true
+    end
+  end
+  return nil, "the recorded Git worktree and branch no longer match"
+end
+
 -- Ref new branches start from: config, origin/HEAD, main, master. Returns nil
 -- when none exists (e.g. default branch "trunk" and no origin/HEAD): never the
 -- literal "HEAD", because a base of HEAD makes every ancestor test pass.

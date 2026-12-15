@@ -1,48 +1,121 @@
--- Allocation registry: one JSON file mapping slug -> allocation entry.
--- Spike: Lua has no file locking, so writes go to a temp file and are renamed
--- into place (atomic on one filesystem). load -> change -> save must not yield
--- (no rex.exec in between) so two actions cannot interleave; see DESIGN.md.
+-- Version-1 allocation registry. Writers share a filesystem guard across
+-- configured actions and scripts, and publish complete JSON files by rename.
 local M = {}
 
-local function read_file(path)
-  local f = io.open(path, "rb")
-  if not f then return nil end
-  local s = f:read("*a")
-  f:close()
-  return s
+function M.missing_file(err, code)
+  return code == 2 or (type(err) == "string" and err:lower():match(": no such file or directory$") ~= nil)
 end
 
--- Creates the data dir. Call before load/save, never between them (it yields).
-function M.ensure_dir(cfg)
-  -- docs: reference/lua rex.exec
-  local r, err = rex.exec({ "mkdir", "-p", cfg.data_dir })
-  if not r or not r.ok then return nil, err or (r and r.stderr) end
-  return true
+local function read_json(path)
+  local f, err, code = io.open(path, "rb")
+  if not f then
+    if M.missing_file(err, code) then return nil end
+    return nil, "cannot read " .. path .. ": " .. tostring(err)
+  end
+  local text, read_err = f:read("*a")
+  local closed, close_err = f:close()
+  if not text or not closed then return nil, "cannot read " .. path .. ": " .. tostring(read_err or close_err) end
+  local data, decode_err = rex.json.decode(text)
+  if type(data) ~= "table" then return nil, "invalid JSON in " .. path .. ": " .. tostring(decode_err) end
+  return data
+end
+
+local function exec(argv)
+  local r, err = rex.exec(argv, { timeout = 3 })
+  return r and r.ok, err or (r and r.stderr) or "command failed"
+end
+
+function M.with_lock(cfg, run)
+  local ready, err = exec({ "mkdir", "-p", cfg.data_dir })
+  if not ready then error("cannot prepare registry directory: " .. err, 0) end
+  local path = cfg.registry_path .. ".lock"
+  local function acquire()
+    local got_lock, lock_err = exec({ "mkdir", path })
+    if got_lock then return true end
+    if exec({ "test", "-d", path }) then return false end
+    -- The previous owner may have released it just after our mkdir.
+    got_lock, lock_err = exec({ "mkdir", path })
+    if got_lock then return true end
+    if exec({ "test", "-d", path }) then return false end
+    error("cannot acquire registry lock " .. path .. ": " .. lock_err, 0)
+  end
+  if not acquire() then
+    error("registry is busy; retry after the active action finishes (lock: " .. path .. ")", 0)
+  end
+  local ok, result = pcall(run)
+  local release_ok, released, release_err = pcall(exec, { "rmdir", path })
+  if not release_ok or not released then
+    local detail = release_ok and release_err or released
+    error("cannot release registry lock " .. path .. ": " .. tostring(detail)
+      .. (ok and "" or " (action error: " .. tostring(result) .. ")"), 0)
+  end
+  if not ok then error(result, 0) end
+  return result
 end
 
 function M.load(cfg)
-  local text = read_file(cfg.registry_path)
-  if not text or text == "" then return { version = 1, entries = {} } end
-  -- docs: reference/lua rex.json.decode
-  local data, err = rex.json.decode(text)
-  if type(data) ~= "table" then
-    return nil, "registry unreadable (" .. cfg.registry_path .. "): " .. tostring(err)
+  local data, err = read_json(cfg.registry_path)
+  if err then return nil, err end
+  if not data then return { version = 1, entries = {} } end
+  if data.version ~= 1 or (data.entries ~= nil and type(data.entries) ~= "table") then
+    return nil, "unsupported or malformed registry: " .. cfg.registry_path
   end
   data.entries = data.entries or {}
   return data
 end
 
-function M.save(cfg, data)
-  local tmp = cfg.registry_path .. ".tmp"
+local function write_json(path, data)
+  local tmp = path .. ".tmp"
   -- docs: reference/lua rex.json.encode
   local text, err = rex.json.encode(data, { indent = true })
   if not text then return nil, err end
   local f, ferr = io.open(tmp, "wb")
   if not f then return nil, ferr end
-  f:write(text, "\n")
-  f:close()
-  local ok, rerr = os.rename(tmp, cfg.registry_path)
-  if not ok then return nil, rerr end
+  local written, werr = f:write(text, "\n")
+  local closed, cerr = f:close()
+  if not written or not closed then
+    os.remove(tmp)
+    return nil, werr or cerr or "could not write " .. tmp
+  end
+  local ok, rerr = os.rename(tmp, path)
+  if not ok then
+    os.remove(tmp)
+    return nil, rerr
+  end
+  return true
+end
+
+function M.save(cfg, data)
+  return write_json(cfg.registry_path, data)
+end
+
+local function pending_path(cfg, slug)
+  assert(type(slug) == "string" and slug:match("^[%w%-]+$"), "invalid registered slug")
+  return cfg.registry_path .. ".reopen." .. slug .. ".json"
+end
+
+function M.pending(cfg, slug)
+  return read_json(pending_path(cfg, slug))
+end
+
+function M.save_pending(cfg, pending)
+  return write_json(pending_path(cfg, pending.slug), pending)
+end
+
+function M.clear_pending(cfg, slug)
+  return os.remove(pending_path(cfg, slug))
+end
+
+-- Registry entries are JSON objects. Compare an entry to the one the action
+-- selected before a prompt or a yielding operation.
+function M.same_entry(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+  for key, value in pairs(a) do
+    if not M.same_entry(value, b[key]) then return false end
+  end
+  for key in pairs(b) do
+    if a[key] == nil then return false end
+  end
   return true
 end
 

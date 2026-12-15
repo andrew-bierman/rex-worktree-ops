@@ -52,12 +52,12 @@ git clone -q "$CACHE/origin.git" "$CACHE/repo" 2>/dev/null
 # A fake GitHub PR ref on origin.
 ( cd "$CACHE/repo" && git push -q origin HEAD:refs/pull/7/head ) >/dev/null 2>&1
 
-check "rex config check passes" bash -c "cd '$ROOT' && rex config check '$INIT' | grep -q 'actions: 4' && ! rex config check '$INIT' | grep -q '^error'"
+check "rex config check passes" bash -c "cd '$ROOT' && rex config check '$INIT' | grep -qx 'actions: 5' && ! rex config check '$INIT' | grep -q '^error'"
 
 # dofile install must work with no REX_WORKTREE_OPS_DIR and a cwd that is not the repo.
 mkdir -p "$CACHE/dofile"
 printf 'dofile("%s/init.lua").setup{ data_dir = "%s/data" }\n' "$ROOT" "$CACHE" > "$CACHE/dofile/init.lua"
-check "dofile install finds itself (no REX_WORKTREE_OPS_DIR)" bash -c "cd '$CACHE/dofile' && env -u REX_WORKTREE_OPS_DIR rex config check '$CACHE/dofile/init.lua' | grep -q 'actions: 4'"
+check "dofile install finds itself (no REX_WORKTREE_OPS_DIR)" bash -c "cd '$CACHE/dofile' && env -u REX_WORKTREE_OPS_DIR rex config check '$CACHE/dofile/init.lua' | grep -qx 'actions: 5'"
 
 if ! rex new "$LABEL" --cwd "$OUTSIDE" --shell none --json -- sleep 3000 \
     >"$CACHE/session.json" 2>"$CACHE/session.stderr"; then
