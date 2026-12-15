@@ -17,7 +17,7 @@
 
 ### P1 Connected-app confirmation
 
-Use `rxw-4av` to check the real picker against a disposable worktree. Capture the installed plugin SHA, server/API and client versions, and the four registered actions. Cancel once and verify that the worktree, registry entry, and panes persist. Then confirm clean teardown and verify that only the intended worktree, allocation, and window disappear. The isolated fixture substitutes the picker, so its green result leaves this gate open.
+Use `rxw-4av` to check the real picker against a disposable worktree. Capture the installed plugin SHA, server/API and client versions, and the five registered actions. Cancel once and verify that the worktree, registry entry, and panes persist. Then confirm clean teardown and verify that only the intended worktree, allocation, and window disappear. The isolated fixture substitutes the picker, so its green result leaves this gate open.
 
 ### P4 First rollout decision
 
@@ -25,4 +25,4 @@ Use `rxw-mcwlf` to assemble one evidence record for a candidate reachable from `
 
 ## Later work
 
-Database setup hooks, automatic registry reconciliation, and broader platform, forwarding, and Redis coverage remain follow-ups. [Reopen a worktree](../README.md#reopen-a-worktree) · [Design follow-ups](DESIGN.md#not-implemented) · [Known limitations](../README.md#limitations)
+[Database setup and cleanup](../README.md#per-repository-database-hooks) are opt-in. Automatic registry reconciliation and broader platform, forwarding, and Redis coverage remain follow-ups. [Reopen a worktree](../README.md#reopen-a-worktree) · [Design follow-ups](DESIGN.md#not-implemented) · [Known limitations](../README.md#limitations)

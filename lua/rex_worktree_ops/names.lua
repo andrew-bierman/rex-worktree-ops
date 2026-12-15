@@ -1,4 +1,6 @@
 -- Pure helpers: slugs, DB names, env lists. No rex.* calls.
+local config = require("rex_worktree_ops.config")
+
 local M = {}
 
 -- "feat/Add Thing!" -> "feat-add-thing" (max 40 chars, never empty).
@@ -10,7 +12,7 @@ function M.slug(branch)
 end
 
 -- Postgres/MySQL-safe identifier: wt_feat_add_thing (<= 43 chars). Deterministic
--- per slug and never dropped by teardown: a reused slug meets the old database.
+-- per slug. Ownership of any database with this name is tracked separately.
 function M.db_name(slug)
   return "wt_" .. slug:gsub("%-", "_")
 end
@@ -36,6 +38,8 @@ function M.env_list(cfg, e)
     WORKTREE_BRANCH = e.branch,
   }
   for k, v in pairs(cfg.env or {}) do env[k] = expand(tostring(v), vars) end
+  local hooks = config.database_hooks_for(cfg, e.repo)
+  if e.database_setup or (hooks and hooks.setup) then env.DB_NAME = e.db_name end
   local list = {}
   for k, v in pairs(env) do list[#list + 1] = k .. "=" .. tostring(v) end
   table.sort(list)

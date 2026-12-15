@@ -2,7 +2,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 if [[ ${1:-} != --fixture ]]; then
-  exec python3 -I "$ROOT/test/isolated-rex.py" --restart bash "$ROOT/test/isolated.sh" --fixture
+  python3 -I "$ROOT/test/isolated-rex.py" --restart bash "$ROOT/test/isolated.sh" --fixture
+  exec bash "$ROOT/test/isolated-db.sh"
 fi
 if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
       $(command -v rex) != "$HOME/bin/rex" ]]; then

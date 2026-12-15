@@ -16,11 +16,46 @@ local function git(cfg, dir, argv)
   return r
 end
 
+function M.definite_refusal(result)
+  -- Git uses 128 for fatal errors. Treat transport errors, timeouts and
+  -- signal-derived statuses as uncertain.
+  return not result.ok and not result.timed_out and not result.cancelled
+    and type(result.code) == "number" and result.code > 0 and result.code <= 128
+end
+
 -- Main repository root for any directory inside a repo or one of its worktrees.
 function M.main_repo(cfg, dir)
   local r = git(cfg, dir, { "rev-parse", "--path-format=absolute", "--git-common-dir" })
   if not r.ok then return nil, r.stderr end
   return (r.stdout:gsub("/%.git/?$", ""))
+end
+
+-- Resolve the linked worktree's own admin directory, never the main .git dir.
+function M.registration_marker(cfg, repo, path)
+  local r = git(cfg, path, { "rev-parse", "--path-format=absolute",
+    "--git-dir", "--git-common-dir", "--show-toplevel" })
+  if not r.ok then return nil, r.stderr end
+  local admin, common, top = r.stdout:match("^([^\n]+)\n([^\n]+)\n(.+)$")
+  if not admin or not common or top ~= path or common:gsub("/%.git/?$", "") ~= repo then
+    return nil, "worktree does not belong to the saved repository and path"
+  end
+  local worktrees = common .. "/worktrees/"
+  if admin:sub(1, #worktrees) ~= worktrees or not admin:sub(#worktrees + 1):match("^[^/]+$") then
+    return nil, "cannot identify a linked worktree administrative directory"
+  end
+  return admin .. "/rex-worktree-ops-registration"
+end
+
+function M.check_removed(cfg, repo, path)
+  local main, err = M.main_repo(cfg, repo)
+  if main ~= repo then return nil, err or "saved repository no longer resolves to the same path" end
+  local r = git(cfg, repo, { "worktree", "list", "--porcelain", "-z" })
+  if not r.ok then return nil, r.stderr end
+  if r.stdout:sub(-1) ~= "\0" then return nil, "cannot verify Git worktree list" end
+  for item in r.stdout:gmatch("[^%z]+") do
+    if item == "worktree " .. path then return nil, "Git still records a worktree at the saved path" end
+  end
+  return true
 end
 
 -- Validate a registered linked checkout without touching its index or files.
@@ -62,9 +97,7 @@ function M.validate_registered(cfg, entry)
   return nil, "the recorded Git worktree and branch no longer match"
 end
 
--- Ref new branches start from: config, origin/HEAD, main, master. Returns nil
--- when none exists (e.g. default branch "trunk" and no origin/HEAD): never the
--- literal "HEAD", because a base of HEAD makes every ancestor test pass.
+-- Use the configured base, origin/HEAD, main or master. Never use HEAD.
 function M.base_ref(cfg, repo)
   if cfg.base_ref and cfg.base_ref ~= "HEAD" then return cfg.base_ref end
   local r = git(cfg, repo, { "symbolic-ref", "--short", "refs/remotes/origin/HEAD" })
