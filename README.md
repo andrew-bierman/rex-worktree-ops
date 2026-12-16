@@ -8,7 +8,49 @@ A git worktree isolates files, not runtime state. Two worktrees still fight over
 
 ## Install
 
-Use Linux, Bash, Git, `ss` from iproute2, and authorized read access to the private `andrew-bierman/rex-worktree-ops` repository. Use Rex 1.0.1 (API 31) from a checksum-verified vendor archive. Configure your Git credential helper and follow the [authenticated pinning instructions](docs/RELEASING.md#install-or-upgrade). See the runbook for [validation and recovery](docs/RELEASING.md#recover) and the [verified drill](docs/release-evidence/pinned-install-recovery.md).
+### Requirements
+
+- Linux, Bash, Git, `ss` from iproute2, and Rex `1.0.1` (API revision 31) or later (verified on Rex 1.0.1, API 31; earlier quick-start trials ran on `0.1.0-preview.22`).
+- [Amber](https://github.com/rawnly/amber) CLI requires Rex API revision >= 18.
+
+### With Amber (recommended)
+
+Add `rex-worktree-ops` to `${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua` (`main = "rex_worktree_ops"` is required because the Lua module name differs from the repository name):
+
+```lua
+amber.setup({
+  plugins = {
+    {
+      "andrew-bierman/rex-worktree-ops",
+      main = "rex_worktree_ops",
+      version = "^0.2.0",
+      opts = {
+        port_base = 20000,
+        commands = {
+          dev   = { "sh", "-c", 'exec npm run dev -- --port "$PORT"' },
+          tests = { "sh", "-c", "exec npm test -- --watch" },
+        },
+      },
+    },
+  },
+})
+
+rex.bind("ctrl+b>w", "worktree_new") -- optional; actions also show in the palette
+```
+
+Then reload Rex and install:
+
+```sh
+rex config reload
+amber install andrew-bierman/rex-worktree-ops
+rex config check
+```
+
+For a config that only loads Worktree Ops, expect `actions: 5`.
+
+### Manual install (without Amber)
+
+For manual pinning from the public `andrew-bierman/rex-worktree-ops` repository, use Rex 1.0.1 (API 31) from a checksum-verified vendor archive and follow the [pinning instructions](docs/RELEASING.md#install-or-upgrade). See the runbook for [validation and recovery](docs/RELEASING.md#recover) and the [verified drill](docs/release-evidence/pinned-install-recovery.md).
 
 Add this to `${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua` after pinning the plugin.
 
