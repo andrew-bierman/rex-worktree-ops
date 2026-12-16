@@ -145,6 +145,8 @@ if __name__ == "__main__":
         cache_base = Path.home() / ".cache" / "rex-worktree-ops" / "t"
         cache_base.mkdir(parents=True, exist_ok=True)
         parent = str(cache_base)
+    else:
+        Path(parent).mkdir(parents=True, exist_ok=True)
     fixture = sys.argv[1:]
     restart = fixture[:1] == ["--restart"]
     if restart:

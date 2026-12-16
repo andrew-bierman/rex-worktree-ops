@@ -136,6 +136,7 @@ local function ask_source(cfg, repo)
   elseif kind == "existing" then
     local items = {}
     for _, b in ipairs(git.branches(cfg, repo)) do items[#items + 1] = { id = b, icon = "branch" } end
+    if #items == 0 then fail("no branches found in " .. repo) end
     local b = ui_pick{ title = "Branch", placeholder = "Filter branches", items = items }
     if b then return b, "existing" end
   else
@@ -428,14 +429,20 @@ end
 
 local function sessions()
   local result, err = attempt(rex.call, "session.list")
-  local ids = type(result) == "table" and index_ids(result.sessions, "session_id")
+  if type(result) ~= "table" then return nil, err or "malformed session.list response" end
+  if result.sessions == nil then return {} end
+  local ids = index_ids(result.sessions, "session_id")
   return ids or nil, err or "malformed session.list response"
 end
 
 local function view_windows(sid)
   local view, err = attempt(rex.session.view, { session_id = sid })
   if not view then return nil, err or "session view failed", true end
-  local windows = type(view) == "table" and view.session_id == sid and index_ids(view.windows, "window_id")
+  if type(view) ~= "table" or view.session_id ~= sid then
+    return nil, "malformed session.view response"
+  end
+  if view.windows == nil then return {} end
+  local windows = index_ids(view.windows, "window_id")
   return windows or nil, "malformed session.view response"
 end
 
@@ -626,7 +633,10 @@ function M.ports(cfg)
           }
         end
       end
-      if args.interactive ~= false and #items > 0 then
+      if args.interactive ~= false then
+        if #items == 0 then
+          fail(args.slug and ("no registered worktree '" .. args.slug .. "'") or "no registered worktrees")
+        end
         -- Read-only display: the palette is the only UI surface (no panel API).
         -- Blocks until dismissed; a failure (no_client...) is reported, not raised.
         local _, why = rex.ui.pick{ title = "Worktree ports", items = items } -- docs: customize/ui (UNTESTED live)
@@ -668,8 +678,8 @@ local function forwards(cfg, sid, rex_bin)
   -- docs: reference/cli `rex forward ls --json` (shape observed on the live server)
   local r = rex.exec({ rex_bin or resolve_rex_bin(cfg), "forward", "ls", "--json", "--session", sid })
   if not r or not r.ok then return {} end
-  local d = rex.json.decode(r.stdout)
-  return d and d.forwards or {}
+  local ok, d = pcall(rex.json.decode, r.stdout)
+  return ok and type(d) == "table" and d.forwards or {}
 end
 
 local function forward_port(f) return tonumber((f.connect or ""):match(":(%d+)$")) end
@@ -696,7 +706,7 @@ function M.preview(cfg)
       local rex_bin = resolve_rex_bin(cfg)
       local url
       local seen = {}
-      for _, f in ipairs(forwards(cfg, sid)) do
+      for _, f in ipairs(forwards(cfg, sid, rex_bin)) do
         seen[f.block_id] = true
         if not url and in_block(entry, forward_port(f)) and f.state ~= "orphaned" then
           url = "http://" .. f.listen
@@ -714,7 +724,7 @@ function M.preview(cfg)
         if not h then fail("could not start rex forward: " .. tostring(err)) end
         for _ = 1, 20 do -- up to ~6s
           local done = h:wait(0.3) -- nil, "timeout" while it still runs
-          for _, f in ipairs(forwards(cfg, sid)) do
+          for _, f in ipairs(forwards(cfg, sid, rex_bin)) do
             if not seen[f.block_id] and in_block(entry, forward_port(f)) then url = "http://" .. f.listen end
           end
           if url then break end

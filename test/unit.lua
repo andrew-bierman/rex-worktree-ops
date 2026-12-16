@@ -1106,5 +1106,84 @@ test("stale operation tokens cannot mutate a replacement or a newer claim", func
   end)
 end)
 
+test("session.view with nil windows (empty session in Rex 1.0.1) reopens cleanly", function()
+  with_open_fixture(function(fixture)
+    fixture.old_windows = nil
+    fixture.new_windows = nil
+    local saved_new_window = rex.session.new_window
+    rex.session.new_window = function(args)
+      fixture.new_windows = {}
+      return saved_new_window(args)
+    end
+    local result = fixture.open()
+    assert(result.status == "opened" and result.session_id == "new" and result.window_id == "replacement")
+  end)
+end)
+
+test("empty registry behavior across open, ports, preview, and teardown", function()
+  lifecycle(function(f)
+    fails_with(function()
+      actions.open(f.cfg).run({ session_id = "s1" }, { slug = "missing" })
+    end, "no registered worktree 'missing'")
+
+    local headless_ports = actions.ports(f.cfg).run({ session_id = "s1" }, { interactive = false })
+    assert(#headless_ports.worktrees == 0 and headless_ports.ui_error == nil)
+
+    fails_with(function()
+      actions.ports(f.cfg).run({ session_id = "s1" }, {})
+    end, "no registered worktrees")
+
+    fails_with(function()
+      actions.ports(f.cfg).run({ session_id = "s1" }, { slug = "missing" })
+    end, "no registered worktree 'missing'")
+
+    fails_with(function()
+      actions.preview(f.cfg).run({ session_id = "s1" }, {})
+    end, "no registered worktrees")
+
+    fails_with(function()
+      actions.teardown(f.cfg).run({ session_id = "s1" }, {})
+    end, "no registered worktrees")
+  end)
+end)
+
+test("worktree_preview reuses resolved rex_bin and tolerates invalid forward ls JSON", function()
+  lifecycle(function(f)
+    f.create()
+    local saved_exec = rex.exec
+    local forward_calls = 0
+    rex.exec = setmetatable({
+      start = function(argv, opts)
+        assert(opts and opts.detach == true)
+        if argv[2] == "forward" and argv[3] == "open" then
+          assert(argv[1] == "/custom/rex")
+          return { wait = function() return nil, "timeout" end }
+        end
+        return nil, "unexpected start"
+      end,
+    }, {
+      __call = function(_, argv)
+        if argv[1] == "test" then return { ok = false, code = 1 } end
+        if argv[2] == "forward" and argv[3] == "ls" then
+          forward_calls = forward_calls + 1
+          assert(argv[1] == "/custom/rex", "expected cfg.rex_bin, got " .. tostring(argv[1]))
+          if forward_calls == 1 then return { ok = true, stdout = "not-json" } end
+          return {
+            ok = true,
+            stdout = rex.json.encode({
+              forwards = { { block_id = "dev-new", connect = "127.0.0.1:20000", listen = "127.0.0.1:41234", state = "open" } },
+            }),
+          }
+        end
+        return saved_exec(argv)
+      end,
+    })
+    local cfg = config.resolve({ data_dir = f.cfg.data_dir, rex_bin = "/custom/rex" })
+    local res = actions.preview(cfg).run({ session_id = "s1" }, { slug = f.entry().slug, open = false })
+    rex.exec = saved_exec
+    assert(res.url == "http://127.0.0.1:41234")
+  end)
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)
