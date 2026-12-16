@@ -7,7 +7,8 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 if [[ ${1:-} != --fixture ]]; then
-  exec env REX_SERVER_MINIMAL_PATH=1 python3 -I "$ROOT/test/isolated-rex.py" bash "$ROOT/test/minimal-path-e2e.sh" --fixture "$@"
+  REX_TEST_PYTHON=${REX_TEST_PYTHON:-$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || command -v python3)}
+  exec env REX_SERVER_MINIMAL_PATH=1 REX_TEST_PYTHON="$REX_TEST_PYTHON" "$REX_TEST_PYTHON" -I "$ROOT/test/isolated-rex.py" bash "$ROOT/test/minimal-path-e2e.sh" --fixture "$@"
 fi
 if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
       $(command -v rex) != "$HOME/bin/rex" ]]; then
@@ -37,7 +38,7 @@ cleanup() {
 trap cleanup EXIT
 
 INIT="$base/minpath_init.lua"
-PYTHON_BIN=$(command -v python3)
+PYTHON_BIN=${REX_TEST_PYTHON:-$(command -v python3)}
 cat > "$INIT" <<EOF
 dofile("$ROOT/init.lua").setup{
   data_dir = "$base/registry",
