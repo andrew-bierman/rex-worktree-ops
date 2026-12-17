@@ -10,8 +10,7 @@ A git worktree isolates files, not runtime state. Two worktrees still fight over
 
 ### Requirements
 
-- Linux, Bash, Git, `ss` from iproute2, and Rex `1.0.1` (API revision 31) or later (verified on Rex 1.0.1, API 31; earlier quick-start trials ran on `0.1.0-preview.22`).
-- [Amber](https://github.com/rawnly/amber) CLI requires Rex API revision >= 18.
+- Linux, Bash, Git, `ss` from iproute2, and Rex `1.0.1` or later.
 
 ### With Amber (recommended)
 
