@@ -259,7 +259,6 @@ Other Rex plugins and tools by the same author:
 - [rex-blocks](https://github.com/andrew-bierman/rex-blocks): command blocks view over ledger data.
 - [rex-composer](https://github.com/andrew-bierman/rex-composer): multi-line composer split for commands and prompts.
 - [rex-status](https://github.com/andrew-bierman/rex-status): spinner and done/error state in the tab for long-running tools.
-- [rex-broadcast](https://github.com/andrew-bierman/rex-broadcast): send text to several panes at once, with guards.
 - [rex-fleet](https://github.com/andrew-bierman/rex-fleet): run one command on all Rex hosts.
 - [rex-markdown](https://github.com/andrew-bierman/rex-markdown): read Markdown beside the terminal, live.
 
