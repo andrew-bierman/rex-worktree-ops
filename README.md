@@ -18,6 +18,8 @@ A git worktree isolates files, not runtime state. Two worktrees still fight over
 Add `rex-worktree-ops` to `${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua` (`main = "rex_worktree_ops"` is required because the Lua module name differs from the repository name):
 
 ```lua
+local amber = dofile(os.getenv("HOME") .. "/.local/share/rex/amber/amber.lua")
+
 amber.setup({
   plugins = {
     {
@@ -37,6 +39,8 @@ amber.setup({
 
 rex.bind("ctrl+b>w", "worktree_new") -- optional; actions also show in the palette
 ```
+
+If you installed Amber with Homebrew, replace the `dofile` path with the path printed by `brew info amber-rex` (for example `/opt/homebrew/opt/amber-rex/libexec/amber.lua`). If your `init.lua` already loads `amber` earlier, omit the `local amber = ...` line.
 
 Then reload Rex and install:
 
@@ -81,7 +85,13 @@ Run the config check only after the runbook's pinning block succeeds and `Instal
 
 For a config that only loads Worktree Ops, expect `actions: 5`. Put the verified Rex binary on your shell's `PATH` for the examples below. The Rex server also resolves `git`, `mkdir`, `rmdir`, `test`, `sleep`, and `env` through its own `PATH`. Activate the pinned checkout and verify the intended endpoint using the [release runbook](docs/RELEASING.md#install-or-upgrade).
 
-From an authenticated clone, `bash install.sh --help` describes the optional installer. The installer prints a setup snippet and leaves `init.lua` for you to edit. Its automated test uses a local fixture repo. The remote curl installer is unverified against the private repository.
+You can also run the optional installer from a local clone (`bash install.sh --help`) or via curl:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-worktree-ops/main/install.sh | bash
+```
+
+The installer prints a setup snippet and leaves `init.lua` for you to edit.
 
 ## Quick start
 
