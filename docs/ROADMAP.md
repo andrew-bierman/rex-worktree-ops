@@ -25,4 +25,4 @@ Use `rxw-mcwlf` to assemble one evidence record for a candidate reachable from `
 
 ## Later work
 
-[Database setup and cleanup](../README.md#per-repository-database-hooks) are opt-in. Automatic registry reconciliation and broader platform, forwarding, and Redis coverage remain follow-ups. [Reopen a worktree](../README.md#reopen-a-worktree) · [Design follow-ups](DESIGN.md#not-implemented) · [Known limitations](../README.md#limitations)
+[Database setup and cleanup](REFERENCE.md#per-repository-database-hooks) are opt-in. Automatic registry reconciliation and broader platform, forwarding, and Redis coverage remain follow-ups. [Reopen a worktree](REFERENCE.md#reopen-a-worktree) · [Design follow-ups](DESIGN.md#not-implemented) · [Known limitations](LIMITATIONS.md)

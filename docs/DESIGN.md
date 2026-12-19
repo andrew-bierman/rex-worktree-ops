@@ -40,7 +40,7 @@ environment. Existing Rex tools only choose or create worktrees.
   registry if it dies with its pane. Branches are kept. Database teardown
   requires an opted-in repository, unchanged command and a matching ownership receipt.
   Reopen checks the Git marker and preserves the receipt without repeating setup.
-  [Hook contract](../README.md#per-repository-database-hooks)
+  [Hook contract](REFERENCE.md#per-repository-database-hooks)
 - **Unpushed check:** `rev-list --count @{u}..HEAD`; exit 128 (no upstream) counts as
   unpushed unless the worktree's HEAD commit is an ancestor of `entry.base` (stored at
   creation), tested in the main repo. The base never falls back to the literal `HEAD`;
@@ -69,7 +69,7 @@ environment. Existing Rex tools only choose or create worktrees.
 `status` is `creating` between reservation and window creation. Such an entry
 can survive an interruption and is available for teardown after inspection.
 `registry.json.reopen.<slug>.json` records a reopen in progress. See the
-[recovery procedure](../README.md#pending-reopen-recovery) and
+[recovery procedure](REFERENCE.md#pending-reopen-recovery) and
 [implementation notes](solutions/design-patterns/rex-worktree-reopen.md).
 
 ## What was found in the Rex API
