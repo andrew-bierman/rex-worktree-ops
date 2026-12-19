@@ -57,4 +57,4 @@ ambiguous reply and uses a concurrent configured action to verify that a
 second invocation cannot create a duplicate.
 
 See the [isolated release check](../../../AGENTS.md#isolated-release-check) and
-[pending reopen recovery](../../../README.md#pending-reopen-recovery).
+[pending reopen recovery](../../REFERENCE.md#pending-reopen-recovery).
