@@ -54,7 +54,7 @@ while [ "${DEFAULT_CONFIG_DIR%/}" != "$DEFAULT_CONFIG_DIR" ]; do DEFAULT_CONFIG_
 [ -n "$CONFIG_DIR" ] || { echo "refusing to install into /" >&2; return 1; }
 local PLUGIN_DIR="$CONFIG_DIR/plugins/rex-worktree-ops"
 local INIT="$CONFIG_DIR/init.lua"
-local REF="${REF:-}" TARGET="" SHA CREATED=0
+local REF="${REF:-}" TARGET="" SHA CREATED=0 FORCE="" TAGS
 # package.path splits on ; and substitutes ?, and the snippet quotes the path.
 case "$PLUGIN_DIR" in
   *[\;\?\"\\]*|*$'\n'*)
@@ -85,8 +85,22 @@ if [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
     echo "$PLUGIN_DIR was installed from ${origin:-an unknown origin}, not $WANT_URL; remove it and re-run to switch" >&2
     return 1
   fi
+  # Unset REPO_URL means the GitHub repo, over any transport, with or without .git.
+  if [ -z "$WANT_URL" ]; then
+    case "${origin%.git}" in
+      *[:/]andrew-bierman/rex-worktree-ops) ;;
+      *)
+        echo "$PLUGIN_DIR was installed from ${origin:-an unknown origin}, not $REPO_URL; set REPO_URL to that origin to keep updating from it, or remove it and re-run" >&2
+        return 1 ;;
+    esac
+  fi
+  # An install killed between `clone --no-checkout` and the checkout has an empty
+  # index and no files, which status reports as every file deleted. Finish it.
+  if [ "$(ls -A "$PLUGIN_DIR")" = .git ] && [ -z "$(git -C "$PLUGIN_DIR" ls-files | head -n1 || true)" ]; then
+    FORCE=-f
+  fi
   # A checkout would keep or silently drop these; neither is an update.
-  if [ -n "$(git -C "$PLUGIN_DIR" status --porcelain --untracked-files=no)" ]; then
+  if [ -z "$FORCE" ] && [ -n "$(git -C "$PLUGIN_DIR" status --porcelain --untracked-files=no)" ]; then
     echo "$PLUGIN_DIR has local changes; commit or discard them (git -C \"$PLUGIN_DIR\" status) and re-run" >&2
     return 1
   fi
@@ -107,8 +121,16 @@ fi
 # v1.0.0-rc1, which are installed only when pinned with REF or when no final
 # release exists.
 if [ -z "$REF" ]; then
-  REF="$(git -C "$PLUGIN_DIR" tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+(\.[0-9]+)*$' | head -n1 || true)"
-  [ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+(\.[0-9]+)*-' | head -n1 || true)"
+  # Ask origin, not the local tag list: fetch never deletes a local tag, so a
+  # release yanked upstream would stay the newest one here for good.
+  if ! TAGS="$(git -C "$PLUGIN_DIR" -c versionsort.suffix=- ls-remote --tags --refs --sort=-v:refname origin 'v*')"; then
+    echo "could not list release tags from $REPO_URL" >&2
+    [ "$CREATED" = 0 ] || rm -rf -- "$PLUGIN_DIR"
+    return 1
+  fi
+  TAGS="$(printf '%s\n' "$TAGS" | sed 's#^.*refs/tags/##')"
+  REF="$(printf '%s\n' "$TAGS" | grep -E '^v[0-9]+(\.[0-9]+)*$' | head -n1 || true)"
+  [ -n "$REF" ] || REF="$(printf '%s\n' "$TAGS" | grep -E '^v[0-9]+(\.[0-9]+)*-' | head -n1 || true)"
   # A release is the tag, even when a branch of the same name exists.
   [ -z "$REF" ] || TARGET="refs/tags/$REF"
   [ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" symbolic-ref --short -q refs/remotes/origin/HEAD | sed 's#^origin/##' || true)"
@@ -135,7 +157,7 @@ if ! SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "$TARGET^{commit}")"
   [ "$CREATED" = 0 ] || rm -rf -- "$PLUGIN_DIR"
   return 1
 fi
-if ! git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q --detach "$SHA"; then
+if ! git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q ${FORCE:+"$FORCE"} --detach "$SHA"; then
   echo "could not check out $REF in $PLUGIN_DIR" >&2
   [ "$CREATED" = 0 ] || rm -rf -- "$PLUGIN_DIR"
   return 1

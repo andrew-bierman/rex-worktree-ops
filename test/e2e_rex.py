@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -51,7 +52,8 @@ def wait_for(probe, what, timeout=10.0):
 
 def free_port_base(count):
     """Start of a run of ports that can all be bound now, below the ephemeral range."""
-    for base in range(21000, 32000, count):
+    start = 21000 + (os.getpid() % 400) * count  # concurrent runs must not all try 21000 first
+    for base in range(start, 32000 - count, count):
         held = []
         try:
             for port in range(base, base + count):
@@ -293,8 +295,7 @@ def awkward_refs(fx):
     fx.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     fx.git("checkout", "-q", "--detach")
     for bad in ("main~1", "HEAD"):
-        result = fx.act("worktree_new", sid, block, check=False, branch=bad, base="main", focus=False)
-        assert result.returncode != 0, f"branch={bad} was accepted: {result.stdout}"
+        fx.refuses("is not a valid branch name", "worktree_new", sid, block, branch=bad, base="main", focus=False)
     assert fx.entries() == {}, fx.entries()
     assert len(fx.git("worktree", "list").splitlines()) == 1, "a refused branch left a worktree"
     # origin/HEAD naming a branch the remote has since renamed falls back to local main.
@@ -553,6 +554,403 @@ def ports_and_preview(fx):
 
     gone = fx.act("worktree_teardown", sid, block, slug="web", yes=True)
     assert len(gone["forwards_closed"]) == 2 and forwards() == [], gone
+
+
+def serving(fx, sid, block, slug, dev, port):
+    """Starts the fixture web server in a dev pane and waits until Rex reports it."""
+    rex("send", "-s", sid, "-b", dev, "(" + SERVE.format(python=shlex.quote(sys.executable), port=port) + ")")
+    rex("send-key", "-s", sid, "-b", dev, "enter")
+    wait_for(
+        lambda: fx.act("worktree_ports", sid, block, slug=slug, interactive=False)["worktrees"][0]["live"]["dev"]["ports"] == [port],
+        f"the dev server on {port}",
+        20,
+    )
+
+
+@scenario
+def forward_left_in_old_session(fx):
+    """Teardown closes a preview forward in a session the window has since left."""
+    base = free_port_base(20)
+    fx.configure(f"port_base = {base}, rex_bin = \"{os.environ['REX_TEST_BINARY']}\",")
+    home, home_block = fx.session()
+    away, _ = fx.session()
+    made = fx.act("worktree_new", home, home_block, branch="roam", focus=False)
+    serving(fx, home, home_block, "roam", made["blocks"]["dev"], base)
+    fx.act("worktree_preview", home, home_block, slug="roam", open=False)
+    rex("window", "move", "-s", home, made["window_id"], "--to", away)
+    # Reopening records the new session, so the forward's session is no longer on record.
+    assert fx.act("worktree_open", home, home_block, slug="roam")["session_id"] == away
+    gone = fx.act("worktree_teardown", home, home_block, slug="roam", yes=True)
+    left = rex_json("forward", "ls", "--json", "-A").get("forwards") or []
+    assert len(gone["forwards_closed"]) == 1 and left == [], (gone, left)
+
+
+@scenario
+def preview_after_forward_client_dies(fx):
+    """A forward whose client process died is replaced, not handed out again."""
+    base = free_port_base(20)
+    fx.configure(f"port_base = {base}, rex_bin = \"{os.environ['REX_TEST_BINARY']}\",")
+    sid, block = fx.session()
+    made = fx.act("worktree_new", sid, block, branch="lost", focus=False)
+    serving(fx, sid, block, "lost", made["blocks"]["dev"], base)
+    first = fx.act("worktree_preview", sid, block, slug="lost", open=False)
+
+    def forwards():
+        return rex_json("forward", "ls", "--json", "-s", sid).get("forwards") or []
+
+    # Only this fixture's server has this session, so the match is its own client.
+    clients = subprocess.run(
+        ["pgrep", "-f", "forward open --no-open --session " + sid], text=True, capture_output=True
+    ).stdout.split()
+    assert clients, "no forward client process to stop"
+    for pid in clients:
+        os.kill(int(pid), signal.SIGKILL)
+    wait_for(lambda: all(f.get("state") != "active" for f in forwards()), "the forward to leave the active state", 20)
+    again = fx.act("worktree_preview", sid, block, slug="lost", open=False)
+    assert again["url"] != first["url"], (first, again)
+    got = subprocess.run(["curl", "-fsS", "--max-time", "10", again["url"] + "/file.txt"], text=True, capture_output=True)
+    assert got.stdout == "repo\n", got
+    gone = fx.act("worktree_teardown", sid, block, slug="lost", yes=True)
+    assert forwards() == [], gone
+
+
+@scenario
+def pull_request(fx):
+    """pr=N checks out pull/N/head as pr-N; only an untouched checkout tears down."""
+    origin = fx.base / "origin.git"
+    fx.git("clone", "-q", "--bare", str(fx.repo), str(origin))
+    fx.git("remote", "add", "origin", str(origin))
+    fx.git("fetch", "-q", "origin")
+    # A real PR head is never on main: a fixture that is proves nothing about teardown.
+    fx.git("checkout", "-q", "--detach")
+    fx.commit(fx.repo, "pr work")
+    head = fx.git("rev-parse", "HEAD")
+    fx.git("push", "-q", "origin", "HEAD:refs/pull/7/head")
+    fx.git("checkout", "-q", "main")
+    sid, block = fx.session()
+
+    made = fx.act("worktree_new", sid, block, pr=7, focus=False)
+    assert (made["slug"], made["branch"]) == ("pr-7", "pr-7"), made
+    assert fx.git("symbolic-ref", "HEAD", cwd=made["path"]) == "refs/heads/pr-7"
+    assert fx.git("rev-parse", "HEAD", cwd=made["path"]) == head
+    assert fx.entries()["pr-7"]["pr_head_sha"] == head, fx.entries()["pr-7"]
+    # pr-7 is checked out now: asking again fails before anything is reserved.
+    fx.refuses("checked out in another worktree", "worktree_new", sid, block, pr=7, focus=False)
+    assert list(fx.entries()) == ["pr-7"], fx.entries()
+
+    # A commit on top of the fetched head exists nowhere else.
+    fx.commit(made["path"], "local work")
+    fx.refuses("unpushed work", "worktree_teardown", sid, block, slug="pr-7", yes=True)
+    fx.git("reset", "-q", "--hard", head, cwd=made["path"])
+    fx.act("worktree_teardown", sid, block, slug="pr-7", yes=True)
+    assert fx.git("rev-parse", "refs/heads/pr-7") == head, "teardown must keep the branch"
+
+    # The PR is force-pushed: the kept pr-7 follows it on the next run.
+    fx.git("checkout", "-q", "--detach", head)
+    fx.git("commit", "-q", "--amend", "--allow-empty", "-m", "pr work, rebased")
+    rebased = fx.git("rev-parse", "HEAD")
+    fx.git("push", "-q", "-f", "origin", "HEAD:refs/pull/7/head")
+    fx.git("checkout", "-q", "main")
+    assert rebased != head
+    again = fx.act("worktree_new", sid, block, pr=7, focus=False)
+    assert fx.git("rev-parse", "HEAD", cwd=again["path"]) == rebased
+    assert fx.entries()["pr-7"]["pr_head_sha"] == rebased
+    assert again["port_base"] == made["port_base"], "the freed block was not reused"
+    fx.act("worktree_teardown", sid, block, slug="pr-7", yes=True)
+
+    # A PR that does not exist, and a number that is not one, reserve nothing.
+    fx.refuses("git fetch of PR 99 failed", "worktree_new", sid, block, pr=99, focus=False)
+    result = fx.act("worktree_new", sid, block, check=False, pr=0, focus=False)
+    assert result.returncode != 0, result.stdout
+    assert fx.entries() == {} and len(fx.git("worktree", "list").splitlines()) == 1
+    assert fx.git("branch", "--list", "pr-99", "pr-0") == ""
+
+
+@scenario
+def allocation(fx):
+    """Blocks go lowest-first, slugs stay unique, and a full pool fails without leaking."""
+    base = free_port_base(30)
+    # No worktree_root: the documented default is a sibling <repo>-worktrees.
+    fx.init.write_text(
+        f'dofile("{ROOT}/init.lua").setup{{\n'
+        f'  data_dir = "{fx.base}/registry", port_base = {base}, max_worktrees = 3,\n'
+        '  label_prefix = "tree",\n'
+        '  env = { URL = "db://{db_name}/{redis_db}/{slug}/{port_base}" },\n}\n'
+    )
+    sid, block = fx.session()
+    one = fx.act("worktree_new", sid, block, branch="feat/x", focus=False)
+    assert (one["slug"], one["port_base"], one["path"]) == ("feat-x", base, f"{fx.repo}-worktrees/feat-x"), one
+    # feat-x and feat/x are different branches with the same slug.
+    two = fx.act("worktree_new", sid, block, branch="feat-x", focus=False)
+    assert (two["slug"], two["port_base"], two["db_name"]) == ("feat-x-2", base + 10, "wt_feat_x_2"), two
+    assert two["port_range_end"] == base + 19, two
+    labels = {b["block_id"]: b.get("label") for b in rex_json("block", "ls", "-s", sid, "--json")["blocks"]}
+    assert {role: labels[two["blocks"][role]] for role in two["blocks"]} == {
+        role: f"tree.feat-x-2.{role}" for role in ("agent", "dev", "tests")}, labels
+    shell(sid, two["blocks"]["tests"], 'echo "$URL $REDIS_DB $REDIS_PREFIX $PORT_RANGE_END $WORKTREE_BRANCH"',
+          f"db://wt_feat_x_2/1/feat-x-2/{base + 10} 1 feat-x-2: {base + 19} feat-x")
+    fx.act("worktree_new", sid, block, branch="three", focus=False)
+
+    fx.refuses("no free port block", "worktree_new", sid, block, branch="four", focus=False)
+    assert sorted(fx.entries()) == ["feat-x", "feat-x-2", "three"], fx.entries()
+    assert fx.git("branch", "--list", "four") == "" and "four" not in fx.git("worktree", "list")
+    assert not Path(f"{fx.repo}-worktrees/four").exists()
+
+    rows = fx.act("worktree_ports", sid, block, interactive=False)["worktrees"]
+    assert [(r["slug"], r["port_base"], r["port_range_end"]) for r in rows] == [
+        ("feat-x", base, base + 9), ("feat-x-2", base + 10, base + 19), ("three", base + 20, base + 29)], rows
+    fx.refuses("no registered worktree 'nope'", "worktree_ports", sid, block, slug="nope", interactive=False)
+
+    # The lowest block comes back first, not the next one up.
+    fx.act("worktree_teardown", sid, block, slug="feat-x", yes=True)
+    four = fx.act("worktree_new", sid, block, branch="four", focus=False)
+    assert (four["port_base"], fx.entries()["four"]["index"]) == (base, 0), four
+
+
+@scenario
+def missing_base(fx):
+    """Without origin/HEAD, main or master a new branch needs base=, and never starts at HEAD."""
+    trunk = fx.base / "trunk"
+    trunk.mkdir()
+    fx.git("init", "-q", "-b", "trunk", cwd=trunk)
+    fx.commit(trunk, "one")
+    sid, block = fx.session(cwd=trunk)
+    fx.refuses("no base ref", "worktree_new", sid, block, branch="feat", focus=False)
+    for args in ({"branch": "--detach", "base": "trunk"}, {"branch": "feat", "base": "--lock"}):
+        fx.refuses("reads as a git option", "worktree_new", sid, block, focus=False, **args)
+    assert fx.entries() == {} and fx.git("branch", "--list", "feat", cwd=trunk) == ""
+    assert len(fx.git("worktree", "list", cwd=trunk).splitlines()) == 1
+
+    made = fx.act("worktree_new", sid, block, branch="feat", base="trunk", focus=False)
+    assert fx.entries()["feat"]["base"] == "trunk"
+    fx.commit(made["path"], "local work")
+    fx.refuses("not contained in trunk", "worktree_teardown", sid, block, slug="feat", yes=True)
+    fx.git("merge", "-q", "--ff-only", "feat", cwd=trunk)
+    fx.act("worktree_teardown", sid, block, slug="feat", yes=True)
+    # An existing local branch is checked out as it is, with no base at all.
+    again = fx.act("worktree_new", sid, block, branch="feat", focus=False)
+    assert fx.git("rev-parse", "HEAD", cwd=again["path"]) == fx.git("rev-parse", "trunk", cwd=trunk)
+
+
+@scenario
+def preview_opener(fx):
+    """The opener runs with the URL last, only when asked, and a missing one fails clearly."""
+    base = free_port_base(10)
+    opened = fx.base / "opened"
+    opener = fx.base / "opener"
+    opener.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {shlex.quote(str(opened))}\n')
+    opener.chmod(0o755)
+    serve = ('commands = { dev = { "/bin/sh", "-c", \'exec "$0" -m http.server "$PORT" --bind 127.0.0.1\', '
+             f'"{sys.executable}" }} }},')
+    fx.configure(f'port_base = {base}, opener = {{ "{opener}", "--new-tab" }}, {serve}')
+    sid, block = fx.session()
+    fx.act("worktree_new", sid, block, branch="web", focus=False)
+    wait_for(lambda: fx.act("worktree_ports", sid, block, slug="web", interactive=False)
+             ["worktrees"][0]["live"]["dev"]["ports"] == [base], "the dev server", 20)
+
+    def forwards():
+        return rex_json("forward", "ls", "--json", "-s", sid).get("forwards") or []
+
+    quiet = fx.act("worktree_preview", sid, block, slug="web", open=False)
+    shown = fx.act("worktree_preview", sid, block, slug="web")  # open defaults to true
+    assert shown["url"] == quiet["url"], (quiet, shown)
+    wait_for(lambda: opened.exists() and len(opened.read_text().splitlines()) >= 2, "the opener to run")
+    time.sleep(0.5)  # a second, unwanted run would land here
+    assert opened.read_text().splitlines() == ["--new-tab", quiet["url"]], opened.read_text()
+
+    fx.configure(f'port_base = {base}, opener = {{ "{fx.base}/no-such-opener" }}, {serve}')
+    fx.refuses("could not run opener", "worktree_preview", sid, block, slug="web")
+    # The forward it found is still the one in use, and asking without a browser still works.
+    assert fx.act("worktree_preview", sid, block, slug="web", open=False)["url"] == quiet["url"]
+    assert len(forwards()) == 1, forwards()
+    fx.act("worktree_teardown", sid, block, slug="web", yes=True)
+    assert forwards() == []
+
+
+@scenario
+def preview_two_listeners(fx):
+    """Two listeners in the dev pane are refused and leave no forward behind."""
+    base = free_port_base(20)
+    listen = fx.base / "listen.py"
+    listen.write_text(
+        "import socket, sys, time\n"
+        "held = [socket.create_server(('127.0.0.1', int(p))) for p in sys.argv[1:]]\n"
+        "time.sleep(600)\n"
+    )
+    fx.configure(f"port_base = {base},")
+    sid, block = fx.session()
+    made = fx.act("worktree_new", sid, block, branch="web", focus=False)
+    dev = made["blocks"]["dev"]
+
+    def forwards():
+        return rex_json("forward", "ls", "--json", "-s", sid).get("forwards") or []
+
+    # Both in the block, then one in and one out: neither says which port is the dev server.
+    shell(sid, dev, "echo ready", "ready")
+    for ports in ((base, base + 1), (base, base + 15)):
+        rex("send-key", "-s", sid, "-b", dev, "ctrl+c")
+        rex("send", "-s", sid, "-b", dev, shlex.join([sys.executable, str(listen), *map(str, ports)]))
+        rex("send-key", "-s", sid, "-b", dev, "enter")
+        wait_for(lambda: fx.act("worktree_ports", sid, block, slug="web", interactive=False)
+                 ["worktrees"][0]["live"]["dev"]["ports"] == list(ports), f"listeners on {ports}", 20)
+        fx.refuses("rex forward open exited early", "worktree_preview", sid, block, slug="web", open=False)
+        assert forwards() == [], forwards()
+    gone = fx.act("worktree_teardown", sid, block, slug="web", yes=True)
+    assert not gone["forwards_closed"] and forwards() == [], gone
+
+
+@scenario
+def headless_prompts(fx):
+    """With no app attached, a missing argument is an error, not a wait or a default."""
+    sid, block = fx.session()
+    made = fx.act("worktree_new", sid, block, branch="kept", focus=False)
+    before = fx.registry.read_text()
+    # No yes=true: the confirmation cannot be shown, so nothing is removed.
+    fx.refuses("cannot show prompt", "worktree_teardown", sid, block, slug="kept")
+    # No slug, no branch: the pickers cannot be shown either.
+    for action in ("worktree_teardown", "worktree_preview", "worktree_new"):
+        fx.refuses("cannot show prompt", action, sid, block)
+    assert fx.registry.read_text() == before and Path(made["path"]).is_dir()
+    assert made["window_id"] in windows(sid) and not Path(f"{fx.registry}.lock").exists()
+    # The ports view is read-only, so it still answers and says why nothing was shown.
+    shown = fx.act("worktree_ports", sid, block)
+    assert shown["ui_error"] and [row["slug"] for row in shown["worktrees"]] == ["kept"], shown
+    fx.act("worktree_teardown", sid, block, slug="kept", yes=True)
+
+
+@scenario
+def git_refusals(fx):
+    """When Git itself says no, the panes, the allocation and the checkout all stay."""
+    sid, block = fx.session()
+    # main is checked out in the repository itself.
+    fx.refuses("git worktree add failed", "worktree_new", sid, block, branch="main", focus=False)
+    assert fx.entries() == {} and not (fx.base / "managed/main").exists()
+
+    made = fx.act("worktree_new", sid, block, branch="locked", focus=False)
+    fx.git("worktree", "lock", made["path"])
+    before = fx.entries()
+    output = fx.refuses("nothing closed, allocation kept", "worktree_teardown", sid, block, slug="locked", yes=True)
+    assert "locked working tree" in output, output
+    assert fx.entries() == before, "a refused removal changed the registration"
+    assert made["window_id"] in windows(sid) and (Path(made["path"]) / "file.txt").exists()
+    assert not Path(f"{fx.registry}.lock").exists()
+    opened = fx.act("worktree_open", sid, block, slug="locked")
+    assert (opened["status"], opened["window_id"]) == ("already_open", made["window_id"]), opened
+    # The block is still taken, and the refusal left no claim that blocks a retry.
+    other = fx.act("worktree_new", sid, block, branch="other", focus=False)
+    assert other["port_base"] == made["port_base"] + 10, other
+    fx.git("worktree", "unlock", made["path"])
+    gone = fx.act("worktree_teardown", sid, block, slug="locked", yes=True)
+    assert gone["closed"] is True and list(fx.entries()) == ["other"], gone
+
+
+@scenario
+def relative_root(fx):
+    """A relative worktree_root is inside the main repository, wherever the pane is."""
+    fx.init.write_text(
+        f'dofile("{ROOT}/init.lua").setup{{ data_dir = "{fx.base}/registry", worktree_root = ".trees" }}\n'
+    )
+    sub = fx.repo / "sub"
+    sub.mkdir()
+    sid, block = fx.session(cwd=sub)
+    made = fx.act("worktree_new", sid, block, branch="inside", focus=False)
+    assert made["path"] == str(fx.repo / ".trees/inside"), made
+    # From a pane of that worktree the root is still the main repository's.
+    nested = fx.act("worktree_new", sid, made["blocks"]["agent"], branch="nested", focus=False)
+    assert nested["path"] == str(fx.repo / ".trees/nested"), nested
+    for slug in ("inside", "nested"):
+        fx.act("worktree_teardown", sid, block, slug=slug, yes=True)
+    assert fx.entries() == {} and len(fx.git("worktree", "list").splitlines()) == 1
+
+
+@scenario
+def interrupted_client(fx):
+    """A `rex do` that is interrupted mid-creation does not wedge the registry lock."""
+    hook = fx.repo / ".git/hooks/post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nsleep 4\n")  # keeps the action inside `git worktree add`, lock held
+    hook.chmod(0o755)
+    sid, block = fx.session()
+    lock = Path(f"{fx.registry}.lock")
+    for name in ("SIGINT", "SIGTERM"):
+        branch = f"cut-{name.lower()}"
+        client = subprocess.Popen(
+            ["rex", "do", str(fx.init), "--action", "worktree_new", "-s", sid, "-b", block,
+             f"branch={branch}", "focus=false"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=os.environ["HOME"],
+        )
+        wait_for(lambda: branch in fx.entries() and lock.exists(), "the reservation under the lock", 20)
+        client.send_signal(getattr(signal, name))
+        client.wait(timeout=10)
+        # Rex aborts the action at its yield: no Lua cleanup runs, so the next action must recover the lock.
+        made = fx.act("worktree_new", sid, block, branch=f"after-{name.lower()}", focus=False)
+        assert made["slug"] == f"after-{name.lower()}" and not lock.exists(), made
+        # The interrupted registration keeps its claim for manual recovery; it is not silently dropped.
+        assert fx.entries()[branch]["operation_token"], fx.entries()[branch]
+    # A lock directory made by anything else (a script, an older version) is still honoured.
+    lock.mkdir()
+    try:
+        fx.refuses("registry is busy", "worktree_new", sid, block, branch="blocked", focus=False)
+    finally:
+        lock.rmdir()
+
+
+@scenario
+def reopen_refusals(fx):
+    """A checkout that no longer matches its registration is not reopened and leaves nothing pending."""
+    sid, block = fx.session()
+    made = fx.act("worktree_new", sid, block, branch="edge", focus=False)
+    rex("window", "close", "-s", sid, made["window_id"])
+    before = windows(sid)
+    fx.git("checkout", "-q", "-b", "other", cwd=made["path"])
+    fx.refuses("branch no longer match", "worktree_open", sid, block, slug="edge")
+    fx.git("checkout", "-q", "--detach", cwd=made["path"])
+    fx.refuses("branch no longer match", "worktree_open", sid, block, slug="edge")
+    fx.git("checkout", "-q", "edge", cwd=made["path"])
+    moved = fx.base / "managed/moved"
+    fx.git("worktree", "move", made["path"], str(moved))
+    fx.refuses("cannot access the registered checkout", "worktree_open", sid, block, slug="edge")
+    fx.git("worktree", "move", str(moved), made["path"])
+    assert windows(sid) == before, "a refused reopen opened a window"
+    assert not list(fx.registry.parent.glob("*.reopen.*")), "a refused reopen left a pending record"
+
+    opened = fx.act("worktree_open", sid, block, slug="edge")
+    assert opened["status"] == "opened" and opened["window_id"] != made["window_id"], opened
+    # Closing every pane closes the window, so the next open has to replace it again.
+    for role in ("agent", "dev", "tests"):
+        rex("block", "close", "-s", sid, opened["blocks"][role])
+    wait_for(lambda: opened["window_id"] not in windows(sid), "the emptied window to close")
+    again = fx.act("worktree_open", sid, block, slug="edge")
+    assert again["status"] == "opened" and again["window_id"] in windows(sid), again
+    assert fx.entries()["edge"]["port_base"] == made["port_base"], "reopen changed the allocation"
+
+
+@scenario
+def slow_creation(fx):
+    """A creation slower than the documented 30s action limit still completes under `rex do`."""
+    fx.configure("git_timeout = 60,")
+    hook = fx.repo / ".git/hooks/post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nsleep 33\n")
+    hook.chmod(0o755)
+    sid, block = fx.session()
+    made = fx.act("worktree_new", sid, block, branch="slow", focus=False)
+    entry = fx.entries()["slow"]
+    assert (entry["status"], entry.get("operation_token")) == ("ready", None), entry
+    assert made["window_id"] in windows(sid) and not Path(f"{fx.registry}.lock").exists()
+
+
+@scenario
+def undecodable_branch(fx):
+    """A branch name Rex cannot carry as UTF-8 is refused, not swapped for a different new branch."""
+    sid, block = fx.session()
+    result = subprocess.run(
+        [b"rex", b"do", str(fx.init).encode(), b"--action", b"worktree_new", b"-s", sid.encode(),
+         b"-b", block.encode(), b"branch=caf\xe9", b"focus=false"],
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=60, cwd=os.environ["HOME"],
+    )
+    assert result.returncode != 0 and b"replacement character" in result.stdout + result.stderr, result
+    assert fx.entries() == {} and fx.git("branch", "--list") == "* main"
 
 
 def main():

@@ -217,4 +217,24 @@ grep -x 'config check' "$W/rex.calls" >/dev/null || fail "trailing slash skipped
 (cd "$W" && env -u REX_CONFIG_DIR HOME="$W/home" XDG_CONFIG_HOME=relxdg PATH="$W/bin:$PATH" bash "$ROOT/install.sh" >/dev/null 2>&1)
 [ ! -e "$W/relxdg" ] || fail "relative XDG_CONFIG_HOME was used"
 expect_fail "no HOME and no config dir" 'cannot find the Rex config directory' env -u HOME -u XDG_CONFIG_HOME -u REX_CONFIG_DIR bash "$ROOT/install.sh"
+# (y) a release tag deleted (yanked) upstream stops being the default on re-run.
+export REPO_URL="$SRC" REX_CONFIG_DIR="$W/cfg9"
+echo yank > "$SRC/f"; g commit -qam yank; g tag v9.0.0
+bash "$ROOT/install.sh" >/dev/null 2>&1
+[ "$(head_of "$W/cfg9/plugins/rex-worktree-ops")" = "$(git -C "$SRC" rev-parse 'refs/tags/v9.0.0^{commit}')" ] || fail "newest tag not installed"
+g tag -d v9.0.0 >/dev/null
+bash "$ROOT/install.sh" >/dev/null 2>"$W/err" || fail "re-run after a yanked tag: $(cat "$W/err")"
+[ "$(head_of "$W/cfg9/plugins/rex-worktree-ops")" = "$(git -C "$SRC" rev-parse 'refs/tags/v1.0^{commit}')" ] || fail "yanked release is still installed"
+
+# (z) an install killed between the clone and the checkout is finished by a re-run.
+mkdir -p "$W/cfg10/plugins"
+git clone -q --no-checkout "$SRC" "$W/cfg10/plugins/rex-worktree-ops"
+REX_CONFIG_DIR="$W/cfg10" bash "$ROOT/install.sh" >/dev/null 2>"$W/err" || fail "unfinished install not resumed: $(cat "$W/err")"
+[ -f "$W/cfg10/plugins/rex-worktree-ops/f" ] || fail "resumed install has no files"
+[ -z "$(git -C "$W/cfg10/plugins/rex-worktree-ops" status --porcelain)" ] || fail "resumed install is dirty"
+
+# (aa) without REPO_URL, a checkout of some other repository is not "updated".
+before_head="$(head_of "$W/cfg9/plugins/rex-worktree-ops")"
+expect_fail "other origin, default REPO_URL" 'was installed from' env -u REPO_URL bash "$ROOT/install.sh"
+[ "$(head_of "$W/cfg9/plugins/rex-worktree-ops")" = "$before_head" ] || fail "other origin was still updated"
 echo "INSTALL_SH_OK"

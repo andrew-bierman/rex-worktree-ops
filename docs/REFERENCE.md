@@ -9,7 +9,7 @@ Run an action from the palette, a key binding, or `rex do FILE --action NAME k=v
 | `worktree_new` | `repo? branch? pr? base? focus?` | Picks a new branch, an existing branch or a PR. Runs `git worktree add`, reserves a port block and DB name, opens the window (agent shell left, dev over tests on the right). A PR is fetched from `pull/N/head` into local branch `pr-N`. |
 | `worktree_open` | `slug` | Reopens a registered, ready linked checkout in the invocation session. Reuses its runtime allocation and returns the existing window when it is already open. |
 | `worktree_ports` | `slug? interactive?` | Shows each allocation joined with the live listening ports per pane. Flags ports outside the block. Returns the data as the action result. |
-| `worktree_preview` | `slug? open?` | Runs `rex forward open --no-open` on the dev pane, then opens the URL. Reuses a forward to a port the dev pane still listens on. Needs exactly one listening port in the dev pane, inside the block. |
+| `worktree_preview` | `slug? open?` | Runs `rex forward open --no-open` on the dev pane, then opens the URL. Reuses an active forward to a port the dev pane still listens on. Needs exactly one listening port in the dev pane, inside the block. |
 | `worktree_teardown` | `slug? yes? discard_ignored?` | Removes the worktree if it is safe (see below). `yes=true` skips only the confirmation. `discard_ignored=true` accepts deleting gitignored files. |
 
 The repo comes from `repo=`, else the pane's working directory, else `repos` in the config. The pane's directory is known only if its shell reports it (OSC 7). Without that, the action falls through to `repos`. A relative `repo=` is resolved from the pane's directory. A pane whose shell reports another host needs an explicit `repo=`.
@@ -30,7 +30,7 @@ An `opened` result includes the new session, window, and role-to-block IDs. An `
 
 The files below are beside `registry.json` in the configured `data_dir`.
 
-1. Confirm that the action has stopped and that no create, open, or teardown action is active against the registry. If cancellation left `registry.json.lock` behind, remove the empty lock directory with `rmdir` after confirming it is abandoned.
+1. Confirm that the action has stopped and that no create, open, or teardown action is active against the registry. If cancellation left `registry.json.lock` behind and the next action still reports `registry is busy`, remove the lock directory (and the `owner` file inside it, if any) after confirming it is abandoned. `registry.json.lock.owner` beside it is a permanent lock file and stays.
 2. Read `registry.json.reopen.<slug>.json`. It records the destination session ID, expected label, and any exact replacement window ID returned by Rex. Use `rex --autostart=false -S "$rxw_endpoint" session ls --json` and `rex --autostart=false -S "$rxw_endpoint" window ls -s "$destination_id" --json` to inspect the intended server. Verify its exact session and window IDs and its ownership before closing it.
 3. If the ready registry entry already points to the live replacement with the recorded exact IDs, repeat `worktree_open` to clear the pending record. Otherwise, retain the pending file until you can confirm that the attempt produced no live replacement or verify that the exact replacement has closed. Back up the pending file before clearing it, then retry with the original slug. Teardown of that slug remains blocked while the pending record exists.
 

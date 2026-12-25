@@ -22,6 +22,13 @@ def stop(process):
             process.wait()
 
 
+def die_with_runner():
+    """Runs in each child before exec: a runner that is SIGKILLed cannot stop them itself."""
+    if sys.platform == "linux":
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
 def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
@@ -37,6 +44,9 @@ def run(root, binary, fixture, restart):
         "SHELL": "/bin/sh",
         "TMPDIR": str(root),
         "LC_ALL": "C",
+        # The plugin's Git runs inside the server: keep it off the machine's own config too.
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
     }
     for name in ("CONFIG", "CACHE", "DATA", "STATE", "RUNTIME"):
         directory = root / name.lower()
@@ -82,10 +92,10 @@ def run(root, binary, fixture, restart):
                  "--block-dir", str(root / "blocks"), "--restore=false", "--tailscale=false",
                  "--no-fs", "--log-level=warn"],
                 env=server_env, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                start_new_session=True,
+                start_new_session=True, preexec_fn=die_with_runner,
             )
             try:
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 30  # a busy machine can take seconds to exec the server
                 while not (root / "rex.sock").is_socket():
                     if server.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("Disposable Rex server did not start")
@@ -101,10 +111,14 @@ def run(root, binary, fixture, restart):
                     print(f"Verified fresh fixture PID {server.pid} after stopping {prior_pid}", flush=True)
                 process = subprocess.Popen(
                     fixture, env=dict(env, REX_TEST_PHASE=phase), stdin=subprocess.DEVNULL,
-                    start_new_session=True,
+                    start_new_session=True, preexec_fn=die_with_runner,
                 )
                 try:
-                    status = process.wait(timeout=180)
+                    # Below the 12 minutes CI gives the step, so the timeout is reported here.
+                    status = process.wait(timeout=600)
+                except subprocess.TimeoutExpired:
+                    print(f"Fixture timed out after 600s: {shlex.join(fixture)}", file=sys.stderr, flush=True)
+                    raise
                 finally:
                     stop(process)
                 if json.loads(request("session", "ls", "--json").stdout)["sessions"]:
@@ -148,6 +162,9 @@ if __name__ == "__main__":
         parent = str(cache_base)
     else:
         Path(parent).mkdir(parents=True, exist_ok=True)
+    resolved = os.path.realpath(parent)
+    if resolved == "/tmp" or resolved.startswith("/tmp/"):
+        raise SystemExit(f"Fixture scratch must be outside /tmp ({resolved})")
     fixture = sys.argv[1:]
     restart = fixture[:1] == ["--restart"]
     if restart:

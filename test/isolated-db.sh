@@ -207,6 +207,36 @@ git -C "$repo" worktree list --porcelain | grep -Fxq "worktree $unmanaged"
 test "$(cat "$unmanaged/fixture.txt")" = fixture
 echo 'PASS explicit ignored-file consent and retry removed only the selected ownership receipt and window'
 
+# A helper that cannot be found has done nothing, so neither action may start.
+if message=$(WORKTREE_FIXTURE_HELPER="$base/no-such-helper" run_action unused worktree_new branch=typo focus=false 2>&1); then
+  printf 'Expected a missing setup helper to stop worktree_new, received: %s\n' "$message" >&2
+  exit 1
+fi
+grep -Fq 'database setup hook executable was not found; nothing was created' <<< "$message"
+test ! -e "$base/managed/typo"
+jq -e '.entries.typo == null' "$registry" >/dev/null
+if git -C "$repo" show-ref --quiet --verify refs/heads/typo; then exit 1; fi
+# The same helper path, so the saved command still matches, but the file is gone.
+printf '#!/bin/sh\nexec bash "$@"\n' > "$base/helper"
+chmod 700 "$base/helper"
+WORKTREE_FIXTURE_HELPER="$base/helper" run_action unused worktree_new branch=helper focus=false >/dev/null
+helper_entry=$(jq -ce '.entries.helper' "$registry")
+helper_receipt=$(cat "$databases/wt_helper")
+mv "$base/helper" "$base/helper.away"
+if message=$(WORKTREE_FIXTURE_HELPER="$base/helper" run_action unused worktree_teardown slug=helper yes=true 2>&1); then
+  printf 'Expected a missing teardown helper to stop teardown, received: %s\n' "$message" >&2
+  exit 1
+fi
+grep -Fq 'database teardown hook executable was not found' <<< "$message"
+test "$(jq -ce '.entries.helper' "$registry")" = "$helper_entry"
+test -f "$base/managed/helper/.git"
+test "$(cat "$databases/wt_helper")" = "$helper_receipt"
+mv "$base/helper.away" "$base/helper"
+restored=$(WORKTREE_FIXTURE_HELPER="$base/helper" run_action unused worktree_teardown slug=helper yes=true)
+jq -e '.database_disposition == "dropped"' <<< "$restored" >/dev/null
+test ! -e "$databases/wt_helper"
+echo 'PASS a missing hook helper stopped create and teardown before anything changed'
+
 run_action unused worktree_teardown slug=adjacent yes=true >/dev/null
 run_action unused worktree_teardown slug=default yes=true >/dev/null
 test "$(cat "$databases/wt_default")" = "manually owned database"

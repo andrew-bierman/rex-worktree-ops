@@ -141,6 +141,7 @@ for _ in $(seq 1 25); do
   fi
   sleep 0.2
 done
+kill -0 "$BUSY_PID" 2>/dev/null || bad "busy listener" "could not bind 127.0.0.1:20000"
 
 INIT_SPACE="$base/space_init.lua"
 cat > "$INIT_SPACE" <<EOF
@@ -161,7 +162,10 @@ if sp_out=$(rex do -s "$SESSION" -b "$BLOCK" "$INIT_SPACE" --action worktree_new
    [[ "$(echo "$sp_out" | jq -r '.slug')" == "feat-foo-bar" ]] &&
    [[ "$(echo "$sp_out" | jq -r '.port_base')" == "20010" ]] &&
    [[ "$(echo "$sp_out" | jq -r '.path')" == "$SPACE_WT/feat-foo-bar" ]]; then
-  sleep 0.5
+  for _ in $(seq 1 50); do
+    if rex block capture -s "$SESSION" -b "$sp_blk" --unwrap --trim 2>/dev/null | grep -qF "AGENT_OK"; then break; fi
+    sleep 0.2
+  done
   if rex block capture -s "$SESSION" -b "$sp_blk" --unwrap --trim 2>/dev/null | grep -qF "AGENT_OK"; then
     ok "detached HEAD + feat/foo-bar + spaces in path + lsof port skip (20010) + pane execution succeeded"
   else
@@ -173,25 +177,15 @@ fi
 kill "$BUSY_PID" >/dev/null 2>&1 || true
 wait "$BUSY_PID" 2>/dev/null || true
 
-# 7. Opener failure check (missing opener binary must fail cleanly)
-INIT_BAD_OPEN="$base/bad_open_init.lua"
-cat > "$INIT_BAD_OPEN" <<EOF
-dofile("$ROOT/init.lua").setup{
-  data_dir = "$base/registry-space",
-  worktree_root = "$SPACE_WT",
-  opener = { "/nonexistent/open-url" },
-}
-EOF
-$PYTHON_BIN -m http.server 20010 --bind 127.0.0.1 >/dev/null 2>&1 &
-DEV_PID=$!
-sleep 0.5
-# Run opener test against a worktree whose dev pane is listening; reuse feat-foo-bar by starting listener on 20010 in dev pane
-rex do -s "$SESSION" -b "$BLOCK" "$INIT_SPACE" --action worktree_teardown slug=feat-foo-bar yes=true >/dev/null 2>&1 || true
-kill "$DEV_PID" >/dev/null 2>&1 || true
-wait "$DEV_PID" 2>/dev/null || true
-
-# Verify bad opener error when previewing
-if bo_out=$(rex do -s "$SESSION" -b "$BLOCK" "$INIT_BAD_OPEN" --action worktree_preview slug=nonexistent 2>&1); then
+# 7. Teardown under a path with spaces, then an unknown slug
+if sp_td=$(rex do -s "$SESSION" -b "$BLOCK" "$INIT_SPACE" --action worktree_teardown slug=feat-foo-bar yes=true 2>"$base/err.log") &&
+   echo "$sp_td" | jq -e '.slug == "feat-foo-bar" and .closed == true' >/dev/null 2>&1 &&
+   [[ ! -e "$SPACE_WT/feat-foo-bar" ]]; then
+  ok "worktree_teardown removed the worktree under a path with spaces"
+else
+  bad "worktree_teardown with spaces in path" "$sp_td $(cat "$base/err.log" 2>/dev/null)"
+fi
+if bo_out=$(rex do -s "$SESSION" -b "$BLOCK" "$INIT_SPACE" --action worktree_preview slug=nonexistent 2>&1); then
   bad "worktree_preview nonexistent slug should fail" "$bo_out"
 elif echo "$bo_out" | grep -qi "no registered worktree"; then
   ok "worktree_preview nonexistent slug fails clearly"

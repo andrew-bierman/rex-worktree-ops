@@ -25,10 +25,61 @@ local function exec(argv)
   return r and r.ok, err or (r and r.stderr) or "command failed"
 end
 
+-- A lock directory alone outlives its owner: Rex aborts a cancelled action (a
+-- `rex do` that got SIGINT or SIGTERM) at its next yield, so no pcall runs and
+-- the directory would block every later action. Where flock(1) exists, the
+-- owner therefore also holds a kernel lock on a sibling file from a child that
+-- Rex stops together with the action, and marks the directory with an `owner`
+-- file. A marked directory whose kernel lock is free has no live owner and is
+-- taken over. An unmarked directory (a script, or a host without flock) is
+-- always honoured. The holder sleeps for an hour, not forever: Rex does not
+-- stop it when the client is killed outright (SIGKILL), and it must not hold
+-- the lock for good then. No action runs anywhere near that long.
+local HOLDER = [[
+command -v flock >/dev/null 2>&1 || exit 4
+exec 9>>"$1.owner" || exit 4
+flock -n 9 || exit 1
+if ! mkdir "$1" 2>/dev/null; then
+  [ -d "$1" ] && [ -f "$1/owner" ] || exit 1
+fi
+printf %s "$2" > "$1/owner" || exit 3
+exec sleep 3600
+]]
+
+local function read_file(path)
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local text = f:read("*a")
+  f:close()
+  return text
+end
+
+-- Returns the holder handle once this action owns the lock, false when the
+-- host cannot hold it this way, or raises when the lock is busy.
+local function hold_lock(path, busy)
+  local can_start, start = pcall(function() return rex.exec.start end)
+  local token = can_start and start and M.new_id()
+  local holder = token and start({ "sh", "-c", HOLDER, "sh", path, token })
+  if not holder then return false end
+  for _ = 1, 200 do
+    local exited = holder:wait(0.05) -- nil while it still runs
+    if exited then
+      if exited.code == 1 then error(busy, 0) end
+      if exited.code == 4 then return false end
+      break
+    end
+    if read_file(path .. "/owner") == token then return holder end
+  end
+  pcall(function() holder:kill() end)
+  error("cannot acquire registry lock " .. path, 0)
+end
+
 function M.with_lock(cfg, run)
   local ready, err = exec({ "mkdir", "-p", cfg.data_dir })
   if not ready then error("cannot prepare registry directory: " .. err, 0) end
   local path = cfg.registry_path .. ".lock"
+  local busy = "registry is busy; retry after the active action finishes (lock: " .. path .. ")"
+  local holder = hold_lock(path, busy)
   local function acquire()
     if exec({ "mkdir", path }) then return true end
     if exec({ "test", "-d", path }) then return false end
@@ -38,11 +89,20 @@ function M.with_lock(cfg, run)
     if exec({ "test", "-d", path }) then return false end
     error("cannot acquire registry lock " .. path .. ": " .. lock_err, 0)
   end
-  if not acquire() then
-    error("registry is busy; retry after the active action finishes (lock: " .. path .. ")", 0)
-  end
+  if not holder and not acquire() then error(busy, 0) end
   local ok, result = pcall(run)
-  local release_ok, released, release_err = pcall(exec, { "rmdir", path })
+  local release_ok, released, release_err
+  if holder then
+    -- No yield before the directory is gone, so a cancel cannot split this.
+    os.remove(path .. "/owner")
+    release_ok, released, release_err = true, os.remove(path)
+    pcall(function()
+      holder:kill()
+      holder:wait(2)
+    end)
+  else
+    release_ok, released, release_err = pcall(exec, { "rmdir", path })
+  end
   if not release_ok or not released then
     local detail = release_ok and release_err or released
     error("cannot release registry lock " .. path .. ": " .. tostring(detail)
@@ -107,6 +167,11 @@ local function write_json(path, data)
   -- docs: reference/lua rex.json.encode
   local text, err = rex.json.encode(data, { indent = true })
   if not text then return nil, err end
+  -- Rex replaces bytes that are not UTF-8 (a Latin-1 directory name, say), so
+  -- the saved entry would never again match the one the action holds.
+  if not M.same_entry(rex.json.decode(text), data) then
+    return nil, "cannot save " .. path .. ": a value is not valid UTF-8 and would not read back unchanged"
+  end
   local f, ferr = io.open(tmp, "wb")
   if not f then return nil, ferr end
   local written, werr = f:write(text .. "\n")
