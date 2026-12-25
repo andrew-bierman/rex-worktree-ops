@@ -35,6 +35,25 @@ function M.main_repo(cfg, dir)
   return (r.stdout:gsub("/%.git/?$", ""))
 end
 
+-- True when `repo` (from main_repo) is a git directory that keeps its checkout
+-- somewhere else: a submodule (<super>/.git/modules/<name>) or a clone made
+-- with --separate-git-dir. A sibling "<repo>-worktrees" would then sit inside
+-- or beside the git directory, not beside the checkout.
+function M.detached_git_dir(cfg, repo)
+  local r = git(cfg, repo, { "rev-parse", "--is-bare-repository", "--is-inside-git-dir" })
+  return r.ok and r.stdout == "false\ntrue"
+end
+
+-- Another ref that `name` already means: a tag, or a remote-tracking branch
+-- such as origin/topic. A new local branch of that name makes every later
+-- `git rev-parse <name>` ambiguous, including the default base origin/main.
+function M.shadowed_ref(cfg, repo, name)
+  for _, prefix in ipairs({ "refs/remotes/", "refs/tags/" }) do
+    if git(cfg, repo, { "show-ref", "--verify", "--quiet", prefix .. name }).ok then return prefix .. name end
+  end
+  return nil
+end
+
 -- Resolve the linked worktree's own admin directory, never the main .git dir.
 function M.registration_marker(cfg, repo, path)
   local r = git(cfg, path, { "rev-parse", "--path-format=absolute",
@@ -123,8 +142,8 @@ function M.branches(cfg, repo)
   local r = git(cfg, repo, { "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin" })
   local seen, list = {}, {}
   if not r.ok then return list end
-  for name in r.stdout:gmatch("[^\n]+") do
-    name = name:gsub("^refs/heads/", ""):gsub("^refs/remotes/origin/", "")
+  for ref in r.stdout:gmatch("[^\n]+") do
+    local name = ref:gsub("^refs/heads/", ""):gsub("^refs/remotes/origin/", "")
     if name ~= "HEAD" and not seen[name] then
       seen[name] = true
       list[#list + 1] = name
@@ -220,16 +239,33 @@ function M.hidden_edits(cfg, path)
     local names = { unpack(flagged, first, math.min(first + 199, #flagged)) }
     local staged = git(cfg, path, { "--literal-pathspecs", "ls-files", "-s", "-z", "--", unpack(names) })
     if not staged.ok then return nil, staged.stderr end
-    local index = {}
-    for id, name in staged.stdout:gmatch("%d+ (%x+) %d\t([^%z]+)%z") do index[name] = id end
-    local hashed = git(cfg, path, { "hash-object", "--", unpack(names) })
-    if not hashed.ok then return nil, hashed.stderr end
-    local i = 0
-    for id in hashed.stdout:gmatch("%x+") do
-      i = i + 1
-      if index[names[i]] ~= id then edited[#edited + 1] = names[i] end
+    local index, files = {}, {}
+    for mode, id, name in staged.stdout:gmatch("(%d+) (%x+) %d\t([^%z]+)%z") do
+      if mode == "120000" then
+        -- The index holds the link text; hash-object would follow the link
+        -- and hash its target (or fail on a directory).
+        local stored = git(cfg, path, { "cat-file", "blob", id })
+        local now = rex.exec({ "readlink", "--", path .. "/" .. name }, { timeout = cfg.git_timeout })
+        if not stored.ok or not now or (not now.ok and now.code ~= 1) then
+          return nil, "cannot compare the symlink " .. name
+        end
+        -- readlink exits 1 when a regular file replaced the link.
+        if not now.ok or (now.stdout or ""):gsub("\n$", "") ~= stored.stdout then edited[#edited + 1] = name end
+      elseif mode ~= "160000" then -- a gitlink is a nested repository, not a file
+        index[name] = id
+        files[#files + 1] = name
+      end
     end
-    if i ~= #names then return nil, "cannot compare files hidden by skip-worktree or assume-unchanged" end
+    if #files > 0 then
+      local hashed = git(cfg, path, { "hash-object", "--", unpack(files) })
+      if not hashed.ok then return nil, hashed.stderr end
+      local i = 0
+      for id in hashed.stdout:gmatch("%x+") do
+        i = i + 1
+        if index[files[i]] ~= id then edited[#edited + 1] = files[i] end
+      end
+      if i ~= #files then return nil, "cannot compare files hidden by skip-worktree or assume-unchanged" end
+    end
   end
   return edited
 end
@@ -240,8 +276,18 @@ end
 function M.ignored(cfg, path)
   local r = git(cfg, path, { "ls-files", "--others", "--ignored", "--exclude-standard", "--directory" })
   if not r.ok then return nil, r.stderr end
-  local list = {}
-  for line in r.stdout:gmatch("[^\n]+") do list[#list + 1] = line end
+  -- A directory holding only ignored files is listed along with its files.
+  local list, dirs = {}, {}
+  for line in r.stdout:gmatch("[^\n]+") do
+    local inside = false
+    for _, dir in ipairs(dirs) do
+      if line:sub(1, #dir) == dir then inside = true break end
+    end
+    if not inside then
+      list[#list + 1] = line
+      if line:sub(-1) == "/" then dirs[#dirs + 1] = line end
+    end
+  end
   return list
 end
 
@@ -272,7 +318,28 @@ function M.unpushed(cfg, path, repo, base, pr_head_sha)
   end
   local head = git(cfg, path, { "rev-parse", "--verify", "HEAD" })
   if not head.ok or head.stdout == "" then return true, "cannot resolve HEAD" end
-  if git(cfg, repo, { "merge-base", "--is-ancestor", head.stdout, base }).ok then return false end
+  local contained = git(cfg, repo, { "merge-base", "--is-ancestor", head.stdout, base })
+  if contained.ok then return false end
+  -- Exit 1 is "not an ancestor"; anything else means the question failed.
+  if contained.code ~= 1 then
+    return true, "no upstream and the base ref " .. base .. " cannot be resolved (pass base_ref or push the branch)"
+  end
+  -- A squash or rebase merge never makes HEAD an ancestor of base, and pruning
+  -- the merged remote branch removes the last remote ref. Merging HEAD into
+  -- base and getting base's own tree back means base already holds the work.
+  -- Only for a branch (teardown keeps it; detached commits would be lost) whose
+  -- tree differs from the fork point: commits that change no file, such as an
+  -- empty one, have nothing a merge could have absorbed and stay unpushed.
+  -- (merge-tree --write-tree needs git 2.38; older git keeps the refusal.)
+  local fork = git(cfg, repo, { "merge-base", base, head.stdout })
+  if fork.ok and fork.stdout ~= "" and git(cfg, path, { "symbolic-ref", "--quiet", "HEAD" }).ok
+    and not git(cfg, repo, { "diff", "--quiet", fork.stdout, head.stdout }).ok then
+    local base_tree = git(cfg, repo, { "rev-parse", "--verify", "--quiet", base .. "^{tree}" })
+    local merged = git(cfg, repo, { "merge-tree", "--write-tree", base, head.stdout })
+    if base_tree.ok and merged.ok and base_tree.stdout ~= "" and merged.stdout == base_tree.stdout then
+      return false
+    end
+  end
   return true, "no upstream and HEAD is not contained in " .. base
 end
 

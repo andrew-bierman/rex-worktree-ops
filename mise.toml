@@ -14,6 +14,10 @@ run = "mkdir -p $TMPDIR && bash test/smoke.sh"
 description = "Test install.sh against a throwaway config dir (no Rex server needed)"
 run = "bash test/install.sh"
 
+[tasks.unit]
+description = "Unit tests and the real-git end-to-end tests (no Rex server needed)"
+run = "luajit test/unit.lua && bash test/git-real.sh"
+
 [tasks.test]
 description = "check, install-test, then the smoke tests"
 depends = ["check", "install-test", "smoke"]

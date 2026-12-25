@@ -32,6 +32,7 @@ jobs:
           bash -n test/isolated-db-fixture.sh
           bash -n test/minimal-path-e2e.sh
           bash -n test/install.sh
+          bash -n test/git-real.sh
           bash -n install.sh
       - name: Lua lint
         run: luacheck init.lua lua test
@@ -42,6 +43,7 @@ jobs:
             luajit -bl "$f" /dev/null
           done
           luajit test/unit.lua
+          bash test/git-real.sh
       - name: Python syntax check
         run: python3 -m py_compile test/*.py
       - name: Installer test

@@ -130,4 +130,91 @@ bash "$ROOT/install.sh" >/dev/null 2>&1
 { echo 'require("rex_worktree_ops").setup{}'; printf 'local filler%d = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"\n' {1..5000}; } > "$REX_CONFIG_DIR/init.lua"
 out7="$(bash "$ROOT/install.sh" 2>/dev/null)"
 case "$out7" in *"already loads rex_worktree_ops"*) ;; *) fail "long init.lua: existing setup missed" ;; esac
+# expect_fail NAME PATTERN CMD...: the command must fail and say why on stderr.
+expect_fail() {
+  local name="$1" pattern="$2" status=0
+  shift 2
+  "$@" >"$W/out" 2>"$W/err" || status=$?
+  [ "$status" -ne 0 ] || fail "$name: exited 0"
+  grep -e "$pattern" "$W/err" >/dev/null || fail "$name: stderr lacks '$pattern': $(cat "$W/err")"
+}
+head_of() { git -C "$1" rev-parse HEAD; }
+
+# (n) arguments are rejected, not silently ignored into a latest-release install.
+before_head="$(head_of "$P")"
+expect_fail "positional argument" 'takes no arguments' bash "$ROOT/install.sh" v0.1.0
+expect_fail "unknown flag" 'takes no arguments' bash "$ROOT/install.sh" --dry-run
+[ "$(head_of "$P")" = "$before_head" ] || fail "rejected arguments still changed the checkout"
+bash "$ROOT/install.sh" v0.1.0 --help >"$W/help2" 2>/dev/null || fail "--help after another argument"
+grep 'REX_CONFIG_DIR' "$W/help2" >/dev/null || fail "--help after another argument printed no usage"
+
+# (o) REF must name a commit: a file name or an option is not a ref.
+expect_fail "REF naming a file" 'is not a tag, branch or commit' env REF=f bash "$ROOT/install.sh"
+expect_fail "REF that is an option" 'not an option' env REF=--detach bash "$ROOT/install.sh"
+expect_fail "unknown REF" 'is not a tag, branch or commit' env REF=v9.9.9 bash "$ROOT/install.sh"
+[ "$(head_of "$P")" = "$before_head" ] || fail "a bad REF moved the checkout"
+
+# (p) local edits are neither dropped nor reported as an update.
+echo "local edit" > "$P/f"
+expect_fail "local edit" 'has local changes' bash "$ROOT/install.sh"
+[ "$(cat "$P/f")" = "local edit" ] || fail "local edit was discarded"
+git -C "$P" checkout -q -- f
+
+# (q) a release tag moved upstream does not wedge later installs.
+echo seven > "$SRC/f"; g commit -qam seven; g tag -f v1.0 >/dev/null
+bash "$ROOT/install.sh" >/dev/null 2>"$W/err" || fail "moved tag broke the update: $(cat "$W/err")"
+[ "$(head_of "$P")" = "$(git -C "$SRC" rev-parse 'v1.0^{commit}')" ] || fail "moved tag was not followed"
+
+# (r) an upstream branch named like the newest tag does not replace the release.
+g checkout -q -b v1.0 2>/dev/null; echo branchwork > "$SRC/f"; g commit -qam branchwork; g checkout -q main
+bash "$ROOT/install.sh" >/dev/null 2>&1
+[ "$(head_of "$P")" = "$(git -C "$SRC" rev-parse 'refs/tags/v1.0^{commit}')" ] || fail "a branch shadowed the release tag"
+REF=v1.0 bash "$ROOT/install.sh" >/dev/null 2>&1
+[ "$(head_of "$P")" = "$(git -C "$SRC" rev-parse 'refs/tags/v1.0^{commit}')" ] || fail "REF preferred a branch over the tag"
+
+# (s) a branch deleted upstream stops resolving.
+g branch gone
+REF=gone bash "$ROOT/install.sh" >/dev/null 2>&1 || fail "branch REF"
+g branch -q -D gone
+expect_fail "deleted upstream branch" 'is not a tag, branch or commit' env REF=gone bash "$ROOT/install.sh"
+
+# (t) a failed first install leaves no checkout for init.lua to load.
+expect_fail "failed first install" 'is not a tag, branch or commit' env REF=v9.9.9 REX_CONFIG_DIR="$W/cfg5" bash "$ROOT/install.sh"
+[ ! -e "$W/cfg5/plugins/rex-worktree-ops" ] || fail "failed first install left a checkout behind"
+REX_CONFIG_DIR="$W/cfg5" bash "$ROOT/install.sh" >/dev/null 2>&1 || fail "install after a failed first install"
+
+# (u) a destination that is not this plugin's checkout is refused untouched;
+# an empty directory is a fresh install.
+mkdir -p "$W/cfg6/plugins/rex-worktree-ops"
+echo mine > "$W/cfg6/plugins/rex-worktree-ops/notes"
+expect_fail "foreign destination" 'is not a rex-worktree-ops checkout' env REX_CONFIG_DIR="$W/cfg6" bash "$ROOT/install.sh"
+[ "$(cat "$W/cfg6/plugins/rex-worktree-ops/notes")" = mine ] || fail "foreign destination was modified"
+mkdir -p "$W/cfg7/plugins/rex-worktree-ops"
+REX_CONFIG_DIR="$W/cfg7" bash "$ROOT/install.sh" >/dev/null 2>&1 || fail "empty destination directory refused"
+expect_fail "different REPO_URL" 'was installed from' env REPO_URL="$SRC2" bash "$ROOT/install.sh"
+
+# (v) a relative REX_CONFIG_DIR still prints an absolute package.path, and a
+# path Lua cannot hold in package.path is refused before cloning.
+out8="$(cd "$W" && REX_CONFIG_DIR=relcfg bash "$ROOT/install.sh" 2>/dev/null)"
+case "$out8" in *"local dir = \"$W/relcfg/plugins/rex-worktree-ops/lua/\""*) ;; *) fail "relative REX_CONFIG_DIR printed a relative snippet" ;; esac
+expect_fail "config dir with a semicolon" 'package.path cannot hold' env REX_CONFIG_DIR="$W/semi;colon" bash "$ROOT/install.sh"
+[ ! -e "$W/semi;colon" ] || fail "unusable config dir was created"
+
+# (w) a tag that is not a version is not installed as a release.
+SRC4="$W/src4"
+git init -q -b main "$SRC4"
+g4() { git -C "$SRC4" -c user.name=fixture -c user.email=fixture@example.invalid "$@"; }
+echo old > "$SRC4/f"; g4 add f; g4 commit -qm old; g4 tag vendor-import
+echo new > "$SRC4/f"; g4 commit -qam new
+REPO_URL="$SRC4" REX_CONFIG_DIR="$W/cfg8" bash "$ROOT/install.sh" >/dev/null 2>&1
+[ "$(head_of "$W/cfg8/plugins/rex-worktree-ops")" = "$(head_of "$SRC4")" ] || fail "non-version tag installed as a release"
+
+# (x) the default config dir spelled with a trailing slash still gets checked,
+# a relative XDG_CONFIG_HOME is ignored, and no HOME at all is an error.
+rm -f "$W/rex.calls"
+HOME="$W/home" XDG_CONFIG_HOME="$W/xdg" REX_CONFIG_DIR="$W/xdg/rex/" PATH="$W/bin:$PATH" bash "$ROOT/install.sh" >/dev/null 2>&1
+grep -x 'config check' "$W/rex.calls" >/dev/null || fail "trailing slash skipped rex config check"
+(cd "$W" && env -u REX_CONFIG_DIR HOME="$W/home" XDG_CONFIG_HOME=relxdg PATH="$W/bin:$PATH" bash "$ROOT/install.sh" >/dev/null 2>&1)
+[ ! -e "$W/relxdg" ] || fail "relative XDG_CONFIG_HOME was used"
+expect_fail "no HOME and no config dir" 'cannot find the Rex config directory' env -u HOME -u XDG_CONFIG_HOME -u REX_CONFIG_DIR bash "$ROOT/install.sh"
 echo "INSTALL_SH_OK"

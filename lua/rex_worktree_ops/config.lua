@@ -2,7 +2,15 @@
 -- Pure Lua: no rex.* calls, so it is safe to load at config-file load time.
 local M = {}
 
-local function home() return os.getenv("HOME") or "." end
+-- A missing HOME must not turn "~/x" into "./x" or "/x": the registry would
+-- then depend on the working directory of whichever process runs an action.
+local function home()
+  local dir = os.getenv("HOME")
+  if not dir or dir:sub(1, 1) ~= "/" then
+    error("rex-worktree-ops: HOME is not set to an absolute path; set data_dir and avoid ~/ paths", 0)
+  end
+  return (dir:gsub("/+$", ""))
+end
 
 -- "~/x" is a shell spelling: neither Rex nor git expands it.
 function M.expand_home(path)
@@ -11,7 +19,10 @@ function M.expand_home(path)
 end
 
 local function data_home()
-  return os.getenv("XDG_DATA_HOME") or (home() .. "/.local/share")
+  -- XDG: an empty or relative XDG_DATA_HOME is invalid and counts as unset.
+  local xdg = os.getenv("XDG_DATA_HOME")
+  if xdg and xdg:sub(1, 1) == "/" then return (xdg:gsub("/+$", "")) end
+  return home() .. "/.local/share"
 end
 
 local function default_opener()
@@ -125,7 +136,15 @@ local function copy_database_hooks(hooks)
       end
       entry[field] = copy_hook_argv(argv, field)
     end
-    copy[repo] = entry
+    -- Git reports the main repository without "/./", "//" or a trailing
+    -- slash; a key spelled with one would never match and its hooks never run.
+    local canonical = repo:gsub("/%./", "/"):gsub("/%.$", ""):gsub("//+", "/")
+    while canonical:find("/./", 1, true) do canonical = canonical:gsub("/%./", "/") end
+    if #canonical > 1 then canonical = canonical:gsub("/$", "") end
+    if copy[canonical] then
+      error("rex-worktree-ops: database_hooks names the repository " .. canonical .. " twice", 3)
+    end
+    copy[canonical] = entry
   end
   return copy
 end
@@ -178,6 +197,18 @@ local function check_options(cfg)
     end
   end
   if type(cfg.repos) ~= "table" then bad("repos must be a list of paths") end
+  local listed = 0
+  for _ in pairs(cfg.repos) do listed = listed + 1 end
+  if listed ~= #cfg.repos then bad("repos must be a list of paths, not a keyed table") end
+  -- Git has no "~user" expansion either: the path would be created literally.
+  if cfg.worktree_root and (cfg.worktree_root:match("^~[^/]") or not cfg.worktree_root:find("%S")) then
+    bad("worktree_root must be an absolute, relative or ~/ path")
+  end
+  -- Past 65535 the pool silently shrinks and allocation later reports it full.
+  if cfg.port_base + cfg.max_worktrees * cfg.port_block_size - 1 > 65535 then
+    bad(("port_base + max_worktrees * port_block_size must stay within 65535 (pool would end at %d)")
+      :format(cfg.port_base + cfg.max_worktrees * cfg.port_block_size - 1))
+  end
 end
 
 -- The caller supplies the main repository path returned by git.main_repo.
@@ -187,6 +218,9 @@ end
 
 -- Returns a new table: defaults overlaid with opts and copied database hooks.
 function M.resolve(opts)
+  if opts ~= nil and type(opts) ~= "table" then
+    error("rex-worktree-ops: setup expects a table of options", 3)
+  end
   local cfg = {}
   for k, v in pairs(M.defaults) do cfg[k] = v end
   for k, v in pairs(opts or {}) do
