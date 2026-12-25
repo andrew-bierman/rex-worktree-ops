@@ -1,5 +1,7 @@
 # Release and recovery
 
+Tags and GitHub releases are automatic: see [Releasing](../CONTRIBUTING.md#releasing). The steps below cover verification, install and recovery.
+
 Rex Worktree Ops ships as a pinned Git checkout loaded by the Linux Rex server. Use the authenticated install and recovery steps below. The [drill evidence](release-evidence/pinned-install-recovery.md) records the tested pins, commands, and observed results. The [roadmap](ROADMAP.md#p1-connected-app-confirmation) tracks the connected-app check.
 
 ## Prerequisites and release proof

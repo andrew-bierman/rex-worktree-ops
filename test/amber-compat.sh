@@ -14,7 +14,7 @@ package.path = plugin.path .. "/lua/?.lua;" .. plugin.path .. "/lua/?/init.lua;"
 
 local mod = require(plugin.main)
 assert(type(mod) == "table" and type(mod.setup) == "function", "missing setup(opts, ctx)")
-assert(mod.version == "0.2.1", "unexpected version: " .. tostring(mod.version))
+assert(tostring(mod.version):match("^%d+%.%d+%.%d+$"), "unexpected version: " .. tostring(mod.version))
 
 local ctx = { name = "andrew-bierman/rex-worktree-ops", dir = plugin.path, module_dir = plugin.path }
 local cfg = mod.setup(plugin.opts, ctx)
