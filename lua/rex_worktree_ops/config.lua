@@ -53,6 +53,9 @@ M.defaults = {
   -- Seconds allowed for EACH git call. This is not a total: custom actions
   -- have a 30s limit (UNTESTED here) and several git calls can add up past it.
   git_timeout = 8,
+  -- Age at which worktree_new reaps an unclaimed "creating" entry whose
+  -- worktree directory never appeared.
+  stale_creating_seconds = 600,
 }
 
 -- The kernel's ephemeral port range as lo, hi, or nil where unreadable (not Linux).
@@ -77,8 +80,8 @@ function M.ephemeral_warning(cfg)
     .. " (EADDRINUSE). Lower port_base or set it above %d."):format(first, last, lo, hi, hi)
 end
 
-local function copy_hook_argv(argv, field)
-  local message = "rex-worktree-ops: database_hooks " .. field
+local function copy_hook_argv(argv, field, owner)
+  local message = "rex-worktree-ops: " .. (owner or "database_hooks") .. " " .. field
     .. " must be a dense string argv array with a nonempty executable and no NUL bytes"
   if type(argv) ~= "table" or type(argv[1]) ~= "string" or argv[1] == "" then
     error(message, 3)
@@ -121,6 +124,21 @@ local function copy_database_hooks(hooks)
   return copy
 end
 
+-- A string command would otherwise fail deep inside worktree_new, after the
+-- worktree and database already exist.
+local function copy_commands(commands)
+  if type(commands) ~= "table" then error("rex-worktree-ops: commands must be a table", 3) end
+  local copy = {}
+  for role, argv in pairs(commands) do
+    if role ~= "agent" and role ~= "dev" and role ~= "tests" then
+      error("rex-worktree-ops: commands accepts only agent, dev and tests", 3)
+    end
+    -- false keeps meaning "interactive shell", as nil does.
+    if argv ~= false then copy[role] = copy_hook_argv(argv, role, "commands") end
+  end
+  return copy
+end
+
 -- The caller supplies the main repository path returned by git.main_repo.
 function M.database_hooks_for(cfg, repo)
   return (cfg.database_hooks or {})[repo]
@@ -145,6 +163,10 @@ function M.resolve(opts)
     end
   end
   cfg.database_hooks = copy_database_hooks(cfg.database_hooks)
+  cfg.commands = copy_commands(cfg.commands)
+  if type(cfg.stale_creating_seconds) ~= "number" or not (cfg.stale_creating_seconds >= 0) then
+    error("rex-worktree-ops: stale_creating_seconds must be a non-negative number", 2)
+  end
   cfg.data_dir = cfg.data_dir or (data_home() .. "/rex-worktree-ops")
   cfg.registry_path = cfg.data_dir .. "/registry.json"
   return cfg

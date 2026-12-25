@@ -168,9 +168,11 @@ function M.fetch_pr(cfg, repo, n)
   return branch, r, head.ok and head.stdout or nil
 end
 
--- Dirty check: tracked changes and untracked files both count.
+-- Dirty check: tracked changes and untracked files both count. The explicit
+-- flag overrides status.showUntrackedFiles=no, under which both this check and
+-- `git worktree remove`'s own would miss untracked files and delete them.
 function M.dirty(cfg, path)
-  local r = git(cfg, path, { "status", "--porcelain" })
+  local r = git(cfg, path, { "status", "--porcelain", "--untracked-files=normal" })
   if not r.ok then return nil, r.stderr end
   if r.stdout == "" then return false end
   local n = select(2, r.stdout:gsub("\n", "\n")) + 1
