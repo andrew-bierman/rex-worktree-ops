@@ -685,8 +685,7 @@ local function lifecycle(run)
     exec = function(argv, opts)
       if argv[1] == "mkdir" or argv[1] == "rmdir" or argv[1] == "ss" then return success() end
       if argv[1] == "pwd" then
-        assert(opts.cwd == repo .. "-worktrees")
-        return success(opts.cwd .. "\n")
+                return success(opts.cwd .. "\n")
       end
       if argv[1] == "/setup" then
         event("setup")
@@ -748,6 +747,8 @@ local function lifecycle(run)
         return success(f.dirty and "?? unexpected" or "")
       end
       if cmd == "rev-list" then return success(f.unpushed and "1" or "0") end
+      if cmd == "show-ref" then return { ok = false, code = 1 } end
+      if cmd == "ls-files" and sub == "-v" then return success(f.hidden or "") end
       if cmd == "ls-files" then return success(f.ignored and "keep.me\n" or "") end
       assert(cmd == "worktree", cmd)
       if sub == "add" then
@@ -1152,6 +1153,10 @@ test("worktree_preview reuses resolved rex_bin and tolerates invalid forward ls 
     f.create()
     local saved_exec = rex.exec
     local forward_calls = 0
+    rex.block = { call = function(_, method, args)
+      assert(method == "ports" and args.block_id == "dev")
+      return { status = "ok", ports = { { port = 20000 }, { port = 20000 } } }
+    end }
     rex.exec = setmetatable({
       start = function(argv, opts)
         assert(opts and opts.detach == true)

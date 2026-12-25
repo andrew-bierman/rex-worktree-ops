@@ -35,18 +35,25 @@ environment. Existing Rex tools only choose or create worktrees.
   No forward ids are stored: forwards are matched by port block, which also lets teardown close them.
 - **Teardown order:** safety checks (dirty, unpushed, gitignored files), confirm, the same
   checks again, `git worktree remove` (no `--force`), owned database cleanup, release the allocation, close forwards,
-  `session.close_window` last. If git refuses, panes and allocation are untouched; closing the
-  window last also means a teardown run from inside that window has already cleaned the
-  registry if it dies with its pane. Branches are kept. Database teardown
+  release the registry lock, `session.close_window` last. If git refuses, panes and allocation
+  are untouched. Closing the window after the lock is released matters: a teardown run from
+  inside that window dies with its pane, and used to leave the lock behind. If Git drops the
+  worktree but cannot delete every file, teardown finishes and returns `leftover_path`. Branches are kept. Database teardown
   requires an opted-in repository, unchanged command and a matching ownership receipt.
   Reopen checks the Git marker and preserves the receipt without repeating setup.
   [Hook contract](REFERENCE.md#per-repository-database-hooks)
-- **Unpushed check:** `rev-list --count @{u}..HEAD`; exit 128 (no upstream) counts as
+- **Window lookup:** `rex window move` keeps window and block IDs but changes the session, so
+  open, ports, preview and teardown look the recorded window up across all sessions
+  (after `session.attach_all`, without which Rex refuses calls to other sessions).
+- **Spawned `rex` commands** get `REX_SERVER` from `server.status`. Without it they reach the
+  default local server, not necessarily the one running the action.
+- **Unpushed check:** a HEAD contained in any remote-tracking branch is pushed. Otherwise `rev-list --count @{u}..HEAD`; exit 128 (no upstream) counts as
   unpushed unless the worktree's HEAD commit is an ancestor of `entry.base` (stored at
   creation), tested in the main repo. The base never falls back to the literal `HEAD`;
   without a base, `worktree_new` fails (new branch) or teardown treats it as unpushed.
 - **Ignored files:** `git status` omits them and `worktree remove` deletes them, so teardown
-  lists `ls-files -o -i --exclude-standard` and requires `discard_ignored=true`.
+  lists `ls-files -o -i --exclude-standard` and requires `discard_ignored=true`. Edits hidden by `skip-worktree` or `assume-unchanged` are
+  missed by both too, so teardown compares those files with the index and refuses.
 - **PRs** use `git fetch origin pull/N/head:pr-N` (GitHub ref convention), avoiding a `gh` dependency.
 - **Top level stays side-effect free.** `rex config check` executes the file; setup only
   calls `rex.action`.

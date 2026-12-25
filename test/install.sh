@@ -124,4 +124,10 @@ env -u HOME -u XDG_CONFIG_HOME REX_CONFIG_DIR="$W/cfg4" bash "$ROOT/install.sh" 
 echo six > "$SRC/f"; g commit -qam six; g tag v1.0
 bash "$ROOT/install.sh" >/dev/null 2>&1
 [ "$(git -C "$P" rev-parse HEAD)" = "$(git -C "$SRC" rev-parse v1.0)" ] || fail "two-component release tag skipped"
+
+# (m) an early mention in a long init.lua is found: grep -q would close the
+# pipe there and make the check fail under pipefail.
+{ echo 'require("rex_worktree_ops").setup{}'; yes 'local filler = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"' | head -n 5000; } > "$REX_CONFIG_DIR/init.lua"
+out7="$(bash "$ROOT/install.sh" 2>/dev/null)"
+case "$out7" in *"already loads rex_worktree_ops"*) ;; *) fail "long init.lua: existing setup missed" ;; esac
 echo "INSTALL_SH_OK"

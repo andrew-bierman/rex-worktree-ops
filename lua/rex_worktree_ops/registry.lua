@@ -30,11 +30,10 @@ function M.with_lock(cfg, run)
   if not ready then error("cannot prepare registry directory: " .. err, 0) end
   local path = cfg.registry_path .. ".lock"
   local function acquire()
-    local got_lock, lock_err = exec({ "mkdir", path })
-    if got_lock then return true end
+    if exec({ "mkdir", path }) then return true end
     if exec({ "test", "-d", path }) then return false end
     -- The previous owner may have released it just after our mkdir.
-    got_lock, lock_err = exec({ "mkdir", path })
+    local got_lock, lock_err = exec({ "mkdir", path })
     if got_lock then return true end
     if exec({ "test", "-d", path }) then return false end
     error("cannot acquire registry lock " .. path .. ": " .. lock_err, 0)

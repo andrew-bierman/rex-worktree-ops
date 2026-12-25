@@ -13,9 +13,8 @@
 ## Not verified by any test
 
 - App rendering and real user interaction for `rex.ui.pick` and `rex.ui.input`. The isolated test substitutes a teardown confirmation picker.
-- Opening a browser (`open=true`). Tests use `open=false`.
+- Opening a real browser. Tests use `/usr/bin/true` as the opener.
 - The repository picker used with multiple configured repositories.
-- Checking out an existing remote-only branch (git DWIM). Tests create new branches and a fake PR ref.
-- Teardown when the window was already closed by hand, teardown run from a pane inside the window being closed, the preview `orphaned` filter, and the multiple-ports failure message.
+- The preview `orphaned` filter and the multiple-ports failure message.
 - More than 16 concurrent worktrees (the Redis sharing warning).
 - macOS and Windows.

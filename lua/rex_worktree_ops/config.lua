@@ -4,6 +4,12 @@ local M = {}
 
 local function home() return os.getenv("HOME") or "." end
 
+-- "~/x" is a shell spelling: neither Rex nor git expands it.
+function M.expand_home(path)
+  if path == "~" then return home() end
+  return (path:gsub("^~/", function() return home() .. "/" end))
+end
+
 local function data_home()
   return os.getenv("XDG_DATA_HOME") or (home() .. "/.local/share")
 end
@@ -139,6 +145,41 @@ local function copy_commands(commands)
   return copy
 end
 
+-- Bad values would otherwise surface inside an action, some of them after the
+-- worktree and allocation already exist.
+local function check_options(cfg)
+  local function bad(message) error("rex-worktree-ops: " .. message, 4) end
+  local function text(value) return type(value) == "string" and value ~= "" and not value:find("%z") end
+  local function integer(key, high)
+    local v = cfg[key]
+    if type(v) ~= "number" or v < 1 or v > high or v % 1 ~= 0 then
+      bad(key .. " must be a whole number from 1 to " .. high)
+    end
+  end
+  integer("port_base", 65535)
+  integer("port_block_size", 65535)
+  integer("max_worktrees", 65535)
+  if type(cfg.git_timeout) ~= "number" or not (cfg.git_timeout > 0 and cfg.git_timeout < math.huge) then
+    bad("git_timeout must be a positive number of seconds")
+  end
+  for _, key in ipairs({ "data_dir", "worktree_root", "base_ref", "rex_bin" }) do
+    if cfg[key] ~= nil and not text(cfg[key]) then bad(key .. " must be a nonempty string") end
+  end
+  -- `rex forward open wt:x:dev` would read a colon as host:port.
+  if not text(cfg.label_prefix) or cfg.label_prefix:find(":", 1, true) then
+    bad("label_prefix must be a nonempty string without colons")
+  end
+  if type(cfg.env) ~= "table" then bad("env must be a table of NAME = value") end
+  for name, value in pairs(cfg.env) do
+    local kind = type(value)
+    if type(name) ~= "string" or not name:match("^[%a_][%w_]*$")
+      or (kind ~= "string" and kind ~= "number" and kind ~= "boolean") then
+      bad("env must map variable names to strings, numbers or booleans (at " .. tostring(name) .. ")")
+    end
+  end
+  if type(cfg.repos) ~= "table" then bad("repos must be a list of paths") end
+end
+
 -- The caller supplies the main repository path returned by git.main_repo.
 function M.database_hooks_for(cfg, repo)
   return (cfg.database_hooks or {})[repo]
@@ -164,7 +205,28 @@ function M.resolve(opts)
   end
   cfg.database_hooks = copy_database_hooks(cfg.database_hooks)
   cfg.commands = copy_commands(cfg.commands)
-  if type(cfg.stale_creating_seconds) ~= "number" or not (cfg.stale_creating_seconds >= 0) then
+  check_options(cfg)
+  cfg.opener = copy_hook_argv(cfg.opener, "argv", "opener")
+  local repos = {}
+  for i, path in ipairs(cfg.repos) do
+    path = type(path) == "string" and M.expand_home(path) or path
+    if type(path) ~= "string" or path:sub(1, 1) ~= "/" then
+      error("rex-worktree-ops: repos must be a list of absolute or ~/ paths", 2)
+    end
+    repos[i] = path
+  end
+  cfg.repos = repos
+  for _, key in ipairs({ "data_dir", "worktree_root", "rex_bin" }) do
+    if cfg[key] then cfg[key] = M.expand_home(cfg[key]) end
+  end
+  -- A relative registry would depend on the directory of whichever process
+  -- runs the action, giving each its own allocations.
+  if cfg.data_dir and cfg.data_dir:sub(1, 1) ~= "/" then
+    error("rex-worktree-ops: data_dir must be an absolute or ~/ path", 2)
+  end
+  -- The negated form also rejects NaN.
+  if type(cfg.stale_creating_seconds) ~= "number"
+    or not (cfg.stale_creating_seconds >= 0) then -- luacheck: ignore 581
     error("rex-worktree-ops: stale_creating_seconds must be a non-negative number", 2)
   end
   cfg.data_dir = cfg.data_dir or (data_home() .. "/rex-worktree-ops")

@@ -72,6 +72,70 @@ local function block_roles(window)
   return blocks
 end
 
+local function index_ids(list, key)
+  if type(list) ~= "table" then return nil end
+  local found, length = {}, #list
+  for i, item in pairs(list) do
+    if type(i) ~= "number" or i % 1 ~= 0 or i < 1 or i > length
+      or type(item) ~= "table" or not is_string(item[key]) or found[item[key]] then
+      return nil
+    end
+    found[item[key]] = true
+  end
+  for i = 1, length do
+    if list[i] == nil then return nil end
+  end
+  return found
+end
+
+local function attempt(fn, ...)
+  local ok, value, err = pcall(fn, ...)
+  if not ok then return nil, value end
+  return value, err
+end
+
+local function sessions()
+  local result, err = attempt(rex.call, "session.list")
+  if type(result) ~= "table" then return nil, err or "malformed session.list response" end
+  if result.sessions == nil then return {} end
+  local ids = index_ids(result.sessions, "session_id")
+  return ids or nil, err or "malformed session.list response"
+end
+
+local function view_windows(sid)
+  local view, err = attempt(rex.session.view, { session_id = sid })
+  if not view then return nil, err or "session view failed", true end
+  if type(view) ~= "table" or view.session_id ~= sid then
+    return nil, "malformed session.view response"
+  end
+  if view.windows == nil then return {} end
+  local windows = index_ids(view.windows, "window_id")
+  return windows or nil, "malformed session.view response"
+end
+
+-- Which session each open window is in now. `rex window move` keeps window and
+-- block IDs but changes the session, so a recorded session can be out of date.
+-- Attaching also matters: Rex refuses block and window calls to a session this
+-- action's connection is not attached to. Returns the map, plus an error when
+-- some session could not be read.
+local function window_sessions()
+  local ids, problem = sessions()
+  if not ids then return nil, problem end
+  local attached, attach_err = attempt(rex.call, "session.attach_all", { event_scope = "session" })
+  if type(attached) ~= "table" then return nil, attach_err or "session.attach_all failed" end
+  local found, incomplete = {}, nil
+  for sid in pairs(ids) do
+    local windows, err = view_windows(sid)
+    for window_id in pairs(windows or {}) do found[window_id] = sid end
+    if not windows then incomplete = err end
+  end
+  return found, incomplete
+end
+
+local function current_session(found, entry)
+  return found and entry.window_id and found[entry.window_id] or entry.session_id
+end
+
 -- Entry named by args.slug, or chosen from a list. nil if cancelled.
 local function choose_entry(cfg, args, title)
   local data = load_registry(cfg)
@@ -92,22 +156,45 @@ local function choose_entry(cfg, args, title)
   return slug and data.entries[slug]
 end
 
+-- Directories the invoking pane reports, best first. A shell that is logged in
+-- elsewhere reports that machine's path, which must not be looked up here;
+-- then the list is empty and the second result names the host.
+local function pane_dirs(ctx)
+  local dirs = {}
+  if not ctx.block_id then return dirs end
+  local target = { block_id = ctx.block_id, session_id = ctx.session_id }
+  -- docs: reference/lua rex.block.call ; terminal methods `pwd` and `process`
+  local ok, r = pcall(rex.block.call, TERMINAL, "pwd", target)
+  local pwd = ok and type(r) == "table" and r.pwd
+  local host = names.pwd_host(pwd)
+  if host then
+    local here = rex.exec({ "uname", "-n" }, { timeout = 5 })
+    local function short(name) return (name or ""):lower():match("^[^%s.]*") end
+    if here and here.ok and short(here.stdout) ~= short(host) then return dirs, host end
+  end
+  dirs[1] = pwd and names.pwd_to_path(pwd) or nil
+  local pok, process = pcall(rex.block.call, TERMINAL, "process", target)
+  local foreground = pok and type(process) == "table" and process.foreground
+  if type(foreground) == "table" and is_string(foreground.cwd) then dirs[#dirs + 1] = foreground.cwd end
+  return dirs
+end
+
 -- Main repo for the action: args.repo, the pane's cwd, or cfg.repos.
 local function resolve_repo(cfg, ctx, args)
   if args.repo then
-    return git.main_repo(cfg, args.repo) or fail("not a git repository: " .. args.repo)
+    local path = config.expand_home(args.repo)
+    if path:sub(1, 1) ~= "/" then
+      -- git would resolve it from the Rex server's directory.
+      local dir = pane_dirs(ctx)[1]
+      if not dir then fail("repo=" .. args.repo .. " is relative and the pane's directory is unknown; pass an absolute path") end
+      path = dir .. "/" .. path
+    end
+    return git.main_repo(cfg, path) or fail("not a git repository: " .. args.repo)
   end
-  if ctx.block_id then
-    -- docs: reference/lua rex.block.call ; terminal methods `pwd` and `process`
-    local ok, r = pcall(rex.block.call, TERMINAL, "pwd", { block_id = ctx.block_id, session_id = ctx.session_id })
-    local dir = ok and r and names.pwd_to_path(r.pwd)
-    local repo = dir and git.main_repo(cfg, dir)
+  local dirs, host = pane_dirs(ctx)
+  for _, dir in ipairs(dirs) do
+    local repo = git.main_repo(cfg, dir)
     if repo then return repo end
-    local pok, pinfo = pcall(rex.block.call, TERMINAL, "process", { block_id = ctx.block_id, session_id = ctx.session_id })
-    local fg_cwd = pok and type(pinfo) == "table" and type(pinfo.foreground) == "table"
-      and type(pinfo.foreground.cwd) == "string" and pinfo.foreground.cwd ~= "" and pinfo.foreground.cwd or nil
-    local prepo = fg_cwd and git.main_repo(cfg, fg_cwd)
-    if prepo then return prepo end
   end
   if #cfg.repos == 1 then
     return git.main_repo(cfg, cfg.repos[1]) or fail("not a git repository: " .. cfg.repos[1])
@@ -118,6 +205,7 @@ local function resolve_repo(cfg, ctx, args)
     local p = ui_pick{ title = "Repository", items = items } -- docs: customize/ui (UNTESTED live)
     return p and (git.main_repo(cfg, p) or fail("not a git repository: " .. p))
   end
+  if host then fail("pane is on another machine (" .. host .. "); pass repo=PATH for a repository on this one") end
   fail("pane is not in a git repo; pass repo=PATH or set repos = {...} in setup{}")
 end
 
@@ -161,10 +249,11 @@ end
 -- A relative root is joined to the repo, which is where `git -C <repo>
 -- worktree add` creates it. Saved paths must be absolute: later checks run
 -- from the Rex server's working directory.
-local function worktree_root(cfg, repo, managed)
+-- Symlinks are resolved because that is the spelling Git records, and later
+-- checks compare the two.
+local function worktree_root(cfg, repo)
   local root = cfg.worktree_root or (repo .. "-worktrees")
   if root:sub(1, 1) ~= "/" then root = repo .. "/" .. root end
-  if not managed then return root end
   local created = rex.exec({ "mkdir", "-p", root }, { timeout = cfg.git_timeout })
   if not created or not created.ok then fail("cannot prepare the worktree root: " .. root) end
   local resolved = rex.exec({ "pwd", "-P" }, { cwd = root, timeout = cfg.git_timeout })
@@ -221,10 +310,11 @@ function M.new(cfg)
         branch, mode = "pr:" .. pr_number(args.pr), "pr"
       elseif args.branch then
         branch = args.branch
-        mode = git.branch_exists(cfg, repo, branch) and "existing" or "new"
+        mode = git.branch_mode(cfg, repo, branch)
       else
         branch, mode = ask_source(cfg, repo)
         if not branch then return end
+        if mode == "existing" then mode = git.branch_mode(cfg, repo, branch) end
       end
       local pr_head_sha
       if mode == "pr" then
@@ -247,7 +337,7 @@ function M.new(cfg)
 
       local hooks = config.database_hooks_for(cfg, repo)
       local managed = hooks and hooks.setup ~= nil
-      local root = worktree_root(cfg, repo, managed)
+      local root = worktree_root(cfg, repo)
       local registration_id, token = assert(registry.new_id()), assert(registry.new_id())
       local busy = registry.listening_ports()
       return registry.with_lock(cfg, function()
@@ -276,17 +366,41 @@ function M.new(cfg)
             entry.teardown_argv = { unpack(hooks.teardown) }
           end
         end
+        -- Checked before reserving anything, so that a listing afterwards can
+        -- only mean this action's own checkout.
+        local unlisted, listed_err = git.check_removed(cfg, repo, entry.path)
+        if not unlisted then
+          fail("cannot create a worktree at " .. entry.path .. ": " .. tostring(listed_err)
+            .. ". Remove it with git worktree remove (or git worktree prune if its directory is gone), or use another branch name.")
+        end
+        local occupied = not registry.path_absent(entry.path)
+        local layout = panes.layout(cfg, entry)
         data.entries[slug] = entry
         assert(registry.save(cfg, data))
 
         local disposition = managed and "setup pending" or "retained"
         local ran, r = pcall(git.add_worktree, cfg, repo, entry.path, branch, mode, base)
         if not ran or not r or not r.ok then
-          if ran and r and git.definite_refusal(r)
-            and (not managed or registry.path_absent(entry.path))
-            and git.check_removed(cfg, repo, entry.path) then
-            update_entry(cfg, entry, "git_add", disposition, release_entry)
-            fail(lifecycle_error(entry, "git_add", disposition, "git worktree add failed: " .. r.stderr))
+          if ran and r and git.definite_refusal(r) then
+            local detail = "git worktree add failed: " .. r.stderr
+            local none = git.check_removed(cfg, repo, entry.path)
+            if not none then
+              -- A failing post-checkout hook leaves a complete worktree behind.
+              local undone, result = pcall(git.remove_worktree, cfg, repo, entry.path)
+              none = undone and result and result.ok and git.check_removed(cfg, repo, entry.path)
+              if none then
+                detail = detail .. ". Git created the worktree first, so it was removed again; branch "
+                  .. branch .. " was kept"
+              elseif not managed then
+                update_entry(cfg, entry, "git_add", disposition, clear_claim)
+                fail(lifecycle_error(entry, "git_add", disposition, detail
+                  .. ". Git created the worktree anyway. Run worktree_teardown for this registration."))
+              end
+            end
+            if none and ((occupied and not managed) or registry.path_absent(entry.path)) then
+              update_entry(cfg, entry, "git_add", disposition, release_entry)
+              fail(lifecycle_error(entry, "git_add", disposition, detail))
+            end
           end
           fail(lifecycle_error(entry, "git_add", disposition,
             "Git creation may have acted. Inspect the saved path and registration before releasing the allocation."))
@@ -324,7 +438,7 @@ function M.new(cfg)
         local opened, w, err = pcall(function()
           return rex.session.new_window{
             session_id = sid, window_label = cfg.label_prefix .. "." .. slug,
-            layout = panes.layout(cfg, entry), focus = args.focus,
+            layout = layout, focus = args.focus,
           }
         end)
         if not opened then
@@ -427,62 +541,28 @@ local function require_ready(entry, slug)
   end
 end
 
-local function index_ids(list, key)
-  if type(list) ~= "table" then return nil end
-  local found, length = {}, #list
-  for i, item in pairs(list) do
-    if type(i) ~= "number" or i % 1 ~= 0 or i < 1 or i > length
-      or type(item) ~= "table" or not is_string(item[key]) or found[item[key]] then
-      return nil
-    end
-    found[item[key]] = true
-  end
-  for i = 1, length do
-    if list[i] == nil then return nil end
-  end
-  return found
-end
-
-local function attempt(fn, ...)
-  local ok, value, err = pcall(fn, ...)
-  if not ok then return nil, value end
-  return value, err
-end
-
-local function sessions()
-  local result, err = attempt(rex.call, "session.list")
-  if type(result) ~= "table" then return nil, err or "malformed session.list response" end
-  if result.sessions == nil then return {} end
-  local ids = index_ids(result.sessions, "session_id")
-  return ids or nil, err or "malformed session.list response"
-end
-
-local function view_windows(sid)
-  local view, err = attempt(rex.session.view, { session_id = sid })
-  if not view then return nil, err or "session view failed", true end
-  if type(view) ~= "table" or view.session_id ~= sid then
-    return nil, "malformed session.view response"
-  end
-  if view.windows == nil then return {} end
-  local windows = index_ids(view.windows, "window_id")
-  return windows or nil, "malformed session.view response"
-end
-
-local function recorded_window_live(entry, invoking_sid)
+-- Session holding the recorded window, false if it is gone, or nil and why it
+-- cannot be told.
+local function recorded_window_session(entry, invoking_sid)
   local ids, problem = sessions()
   if not ids then return nil, problem end
-  if not ids[entry.session_id] then return false end
-  if entry.session_id ~= invoking_sid then
-    local attached, err = attempt(rex.call, "session.attach_all", { event_scope = "session" })
-    if type(attached) ~= "table" then return nil, err or "session.attach_all failed" end
+  if ids[entry.session_id] then
+    if entry.session_id ~= invoking_sid then
+      local attached, err = attempt(rex.call, "session.attach_all", { event_scope = "session" })
+      if type(attached) ~= "table" then return nil, err or "session.attach_all failed" end
+    end
+    local windows, err, view_failed = view_windows(entry.session_id)
+    if windows and windows[entry.window_id] then return entry.session_id end
+    if not windows then
+      local fresh = view_failed and sessions()
+      if not fresh or fresh[entry.session_id] then return nil, err end
+    end
   end
-  local windows, err, view_failed = view_windows(entry.session_id)
-  if windows then return windows[entry.window_id] == true end
-  if view_failed then
-    local fresh = sessions()
-    if fresh and not fresh[entry.session_id] then return false end
-  end
-  return nil, err
+  local found, err = window_sessions()
+  if not found then return nil, err end
+  if found[entry.window_id] then return found[entry.window_id] end
+  if err then return nil, err end
+  return false
 end
 
 local function pending_recovery(slug, problem)
@@ -527,13 +607,19 @@ function M.open(cfg)
           check_marker(cfg, entry)
         end
 
-        local live, lookup_err = recorded_window_live(entry, sid)
+        local live, lookup_err = recorded_window_session(entry, sid)
         if live == nil then fail("retryable: cannot confirm the recorded Rex window: " .. tostring(lookup_err)) end
         local pending, pending_err = registry.pending(cfg, slug)
         if pending_err then pending_recovery(slug, pending_err) end
         if live then
           if pending and pending.slug == slug and pending.session_id == entry.session_id
             and pending.window_id == entry.window_id then clear_pending(cfg, slug) end
+          if live ~= entry.session_id then
+            local data = load_registry(cfg)
+            entry = data.entries[slug]
+            entry.session_id = live
+            assert(registry.save(cfg, data))
+          end
           return open_result("already_open", entry)
         end
         if pending then pending_recovery(slug, "a previous window creation has an unresolved outcome") end
@@ -598,23 +684,34 @@ end
 
 -- Allocation (registry) joined with what is listening now, per pane. The live
 -- half uses the terminal `ports` method: there is no session-wide ports API.
-local function live_ports(entry)
+local function pane_ports(sid, block_id)
+  -- docs: reference/lua rex.block.call ; terminal method `ports`
+  local r, err = attempt(function()
+    return rex.block.call(TERMINAL, "ports", { block_id = block_id, session_id = sid })
+  end)
+  if type(r) ~= "table" then return nil, tostring(err) end
+  local list, seen = {}, {}
+  for _, p in ipairs(r.ports or {}) do -- one row per address: 127.0.0.1 and ::1 repeat a port
+    if not seen[p.port] then list[#list + 1] = p.port end
+    seen[p.port] = true
+  end
+  table.sort(list)
+  return list, r.status
+end
+
+local function live_ports(entry, sid)
   local live, bad = {}, {}
   for _, role in ipairs(panes.ROLES) do
     local id = entry.blocks[role]
     if id then
-      -- docs: reference/lua rex.block.call ; terminal method `ports`
-      local r, err = rex.block.call(TERMINAL, "ports", { block_id = id, session_id = entry.session_id })
-      if r then
-        local list = {}
-        for _, p in ipairs(r.ports or {}) do list[#list + 1] = p.port end
-        table.sort(list)
-        live[role] = { status = r.status, ports = list }
+      local list, status = pane_ports(sid, id)
+      if list then
+        live[role] = { status = status, ports = list }
         for _, p in ipairs(list) do
           if p < entry.port_base or p >= entry.port_base + entry.port_count then bad[#bad + 1] = p end
         end
       else
-        live[role] = { status = "unavailable", error = err, ports = {} }
+        live[role] = { status = "unavailable", error = status, ports = {} }
       end
     end
   end
@@ -629,15 +726,17 @@ function M.ports(cfg)
     category = "Worktrees",
     keywords = "ports listening allocation",
     args = { slug = "string?", interactive = "boolean?" },
-    run = function(ctx, args)
+    run = function(_, args)
       local data = load_registry(cfg)
       local rows, items, ui_note = {}, {}, nil
+      local found = next(data.entries) and window_sessions()
       for _, e in ipairs(registry.list(data)) do
         if not args.slug or args.slug == e.slug then
-          local live, outside = live_ports(e)
-          local parts = {}
+          local live, outside = live_ports(e, current_session(found, e))
+          local parts, unavailable = {}, false
           for _, role in ipairs(panes.ROLES) do
             local l = live[role]
+            unavailable = unavailable or (l and l.status == "unavailable")
             if l and #l.ports > 0 then parts[#parts + 1] = role .. ":" .. table.concat(l.ports, ",") end
           end
           local row = {
@@ -649,16 +748,16 @@ function M.ports(cfg)
           items[#items + 1] = {
             id = e.slug, title = e.slug, icon = "server",
             subtitle = e.status == "creating" and "creating (incomplete; see recovery in docs/RELEASING.md)"
-              or (#parts > 0 and table.concat(parts, "  ") or "nothing listening"),
+              or (#parts > 0 and table.concat(parts, "  "))
+              or (unavailable and "panes not available (closed?)" or "nothing listening"),
             detail = e.port_base .. "-" .. row.port_range_end
               .. (#outside > 0 and " (outside block: " .. table.concat(outside, ",") .. ")" or ""),
           }
         end
       end
+      if #rows == 0 and args.slug then fail("no registered worktree '" .. args.slug .. "'") end
       if args.interactive ~= false then
-        if #items == 0 then
-          fail(args.slug and ("no registered worktree '" .. args.slug .. "'") or "no registered worktrees")
-        end
+        if #items == 0 then fail("no registered worktrees") end
         -- Read-only display: the palette is the only UI surface (no panel API).
         -- Blocks until dismissed; a failure (no_client...) is reported, not raised.
         local _, why = rex.ui.pick{ title = "Worktree ports", items = items } -- docs: customize/ui (UNTESTED live)
@@ -696,9 +795,19 @@ local function resolve_rex_bin(cfg)
   return "rex"
 end
 
-local function forwards(cfg, sid, rex_bin)
+-- Environment for a spawned rex CLI. Without it the CLI talks to the default
+-- local server, which need not be the one running this action.
+local function rex_env()
+  local status = attempt(function() return rex.call("server.status") end)
+  local listeners = type(status) == "table" and status.listeners
+  for _, listener in ipairs(type(listeners) == "table" and listeners or {}) do
+    if listener.primary and is_string(listener.endpoint) then return { REX_SERVER = listener.endpoint } end
+  end
+end
+
+local function forwards(sid, rex_bin, env)
   -- docs: reference/cli `rex forward ls --json` (shape observed on the live server)
-  local r = rex.exec({ rex_bin or resolve_rex_bin(cfg), "forward", "ls", "--json", "--session", sid })
+  local r = rex.exec({ rex_bin, "forward", "ls", "--json", "--session", sid }, { env = env })
   if not r or not r.ok then return {} end
   local ok, d = pcall(rex.json.decode, r.stdout)
   return ok and type(d) == "table" and d.forwards or {}
@@ -718,19 +827,35 @@ function M.preview(cfg)
     category = "Worktrees",
     keywords = "forward browser url dev server",
     args = { slug = "string?", open = "boolean?" },
-    run = function(ctx, args)
+    run = function(_, args)
       local entry = choose_entry(cfg, args, "Preview which worktree?")
       if not entry then return end
-      local sid, dev = entry.session_id, entry.blocks.dev
+      local sid, dev = current_session(window_sessions(), entry), entry.blocks.dev
       if not dev then fail("worktree has no dev pane registered") end
+      local block = entry.port_base .. "-" .. (entry.port_base + entry.port_count - 1)
 
-      -- Reuse a live forward that already targets this worktree's port block.
-      local rex_bin = resolve_rex_bin(cfg)
+      local ports, ports_err = pane_ports(sid, dev)
+      if not ports then
+        fail("cannot read the dev pane of '" .. entry.slug .. "' (" .. ports_err
+          .. "). If its window is closed, run worktree_open slug=" .. entry.slug .. " first.")
+      end
+      local usable = {}
+      for _, port in ipairs(ports) do
+        if in_block(entry, port) then usable[port] = true end
+      end
+      if not next(usable) then
+        fail(#ports == 0 and ("nothing is listening in the dev pane yet; it needs one port in " .. block)
+          or ("the dev pane listens on " .. table.concat(ports, ", ") .. ", outside its block " .. block
+            .. "; start the server on $PORT"))
+      end
+
+      -- Reuse a live forward, but only to a port the dev pane still listens on.
+      local rex_bin, env = resolve_rex_bin(cfg), rex_env()
       local url
       local seen = {}
-      for _, f in ipairs(forwards(cfg, sid, rex_bin)) do
-        seen[f.block_id] = true
-        if not url and in_block(entry, forward_port(f)) and f.state ~= "orphaned" then
+      for _, f in ipairs(forwards(sid, rex_bin, env)) do
+        seen[f.block_id or ""] = true
+        if not url and usable[forward_port(f) or 0] and f.state ~= "orphaned" then
           url = "http://" .. f.listen
         end
       end
@@ -742,19 +867,19 @@ function M.preview(cfg)
         -- --no-open: the documented --url-only is stale on this server (spike).
         -- docs: reference/lua rex.exec.start ; reference/cli `rex forward open`
         local h, err = rex.exec.start(
-          { rex_bin, "forward", "open", "--no-open", "--session", sid, dev }, { detach = true })
+          { rex_bin, "forward", "open", "--no-open", "--session", sid, dev }, { detach = true, env = env })
         if not h then fail("could not start rex forward: " .. tostring(err)) end
         for _ = 1, 20 do -- up to ~6s
           local done = h:wait(0.3) -- nil, "timeout" while it still runs
-          for _, f in ipairs(forwards(cfg, sid, rex_bin)) do
-            if not seen[f.block_id] and in_block(entry, forward_port(f)) then url = "http://" .. f.listen end
+          for _, f in ipairs(forwards(sid, rex_bin, env)) do
+            if not seen[f.block_id or ""] and usable[forward_port(f) or 0] then url = "http://" .. f.listen end
           end
           if url then break end
           if done then fail("rex forward open exited early: " .. tostring(done.stderr)) end
         end
         if not url then
-          fail("no forward appeared. The dev pane needs exactly one listening port in "
-            .. entry.port_base .. "-" .. (entry.port_base + entry.port_count - 1)
+          pcall(function() h:kill() end) -- detached: it would outlive this failure
+          fail("no forward appeared. The dev pane needs exactly one listening port in " .. block
             .. " (check worktree_ports).")
         end
       end
@@ -806,6 +931,13 @@ local function check_worktree(cfg, entry, args)
   local dirty, why = git.dirty(cfg, entry.path)
   if dirty == nil then fail("cannot read worktree status: " .. tostring(why)) end
   if dirty then fail("refusing: " .. entry.slug .. " has " .. why .. ". Commit or discard them first.") end
+  local hidden, herr = git.hidden_edits(cfg, entry.path)
+  if not hidden then fail("cannot check files hidden from git status: " .. tostring(herr)) end
+  if #hidden > 0 then
+    fail("refusing: " .. entry.slug .. " has " .. #hidden .. " edited file(s) that skip-worktree or assume-unchanged"
+      .. " hides from git status: " .. table.concat(hidden, ", ", 1, math.min(#hidden, 8))
+      .. (#hidden > 8 and ", ..." or "") .. ". Save or restore them first.")
+  end
   local unpushed, uwhy = git.unpushed(cfg, entry.path, entry.repo, entry.base, entry.pr_head_sha)
   if unpushed then fail("refusing: " .. entry.slug .. " has unpushed work (" .. uwhy .. "). Push or merge it first.") end
   local ignored, ierr = git.ignored(cfg, entry.path)
@@ -837,7 +969,7 @@ function M.teardown(cfg)
     category = "Worktrees",
     keywords = "remove delete close free cleanup",
     args = { slug = "string?", yes = "boolean?", discard_ignored = "boolean?" },
-    run = function(ctx, args)
+    run = function(_, args)
       local entry = choose_entry(cfg, args, "Tear down which worktree?")
       if not entry then return end
       if entry.operation_token then
@@ -868,7 +1000,9 @@ function M.teardown(cfg)
         if selected ~= "yes" then return { cancelled = true } end
       end
 
-      return registry.with_lock(cfg, function()
+      local found = window_sessions()
+      local sid = current_session(found, entry)
+      local result = registry.with_lock(cfg, function()
         local pending, pending_err = registry.pending(cfg, entry.slug)
         if pending or pending_err then
           pending_recovery(entry.slug, pending_err or "teardown is blocked until the prior attempt is resolved")
@@ -897,17 +1031,27 @@ function M.teardown(cfg)
         if exists then
           local ran, r = pcall(git.remove_worktree, cfg, entry.repo, entry.path)
           if not ran or not r or not r.ok then
-            if ran and r and git.definite_refusal(r) then
+            if not ran or not r or not git.definite_refusal(r) then
+              fail(lifecycle_error(entry, "git_remove", effect,
+                "Git removal is uncertain. Verify the saved worktree manually before recovery."))
+            end
+            -- Git drops its record even when it could not delete every file
+            -- (say, root-owned ones a container wrote). That is a removal.
+            if not git.check_removed(cfg, entry.repo, entry.path) then
               stop("git_remove", "git worktree remove failed, nothing closed, allocation kept: " .. r.stderr)
             end
-            fail(lifecycle_error(entry, "git_remove", effect,
-              "Git removal is uncertain. Verify the saved worktree manually before recovery."))
+            result.leftover_path = entry.path
           end
           entry = update_entry(cfg, entry, "git_remove", effect, function(current)
             current.phase = "git_removed"
             current.discarded_ignored = result.discarded_ignored
             return current
           end)
+        elseif entry.phase ~= "git_removed" and entry.phase ~= "database_finished"
+          and registry.path_absent(entry.path) and not git.check_removed(cfg, entry.repo, entry.path) then
+          -- The directory was deleted by hand. Drop Git's record too, or it
+          -- blocks the next worktree here. A locked one is refused and kept.
+          pcall(git.remove_worktree, cfg, entry.repo, entry.path)
         end
 
         if effect == "drop" then
@@ -936,32 +1080,46 @@ function M.teardown(cfg)
         end
 
         -- Collect forward IDs with the allocation still reserved, then release it
-        -- before closing the forwards and the window this action may run in.
-        local rex_bin = resolve_rex_bin(cfg)
-        local ids = {}
-        for _, f in ipairs(forwards(cfg, entry.session_id, rex_bin)) do
-          if in_block(entry, forward_port(f)) then ids[#ids + 1] = f.block_id end
+        -- before closing the forwards. A forward stays in the session it was
+        -- opened in when the window moves.
+        local rex_bin, env = resolve_rex_bin(cfg), rex_env()
+        local ids, by_session = {}, {}
+        for _, owner in ipairs(sid == entry.session_id and { sid } or { sid, entry.session_id }) do
+          by_session[owner] = {}
+          for _, f in ipairs(forwards(owner, rex_bin, env)) do
+            if in_block(entry, forward_port(f)) and f.block_id then
+              ids[#ids + 1] = f.block_id
+              table.insert(by_session[owner], f.block_id)
+            end
+          end
         end
         update_entry(cfg, entry, "allocation_release", effect, release_entry)
         result.freed = { port_base = entry.port_base, db_name = entry.db_name }
         result.database_disposition = effect
         result.note = "branch " .. entry.branch .. " was kept (git branch -d to delete it); database " .. entry.db_name
           .. (effect == "dropped" and " was dropped" or " is NOT dropped, drop it before reusing this branch name")
-        if #ids > 0 then
-          local cmd = { rex_bin, "forward", "close", "--session", entry.session_id }
-          for _, id in ipairs(ids) do cmd[#cmd + 1] = id end
-          rex.exec(cmd) -- docs: reference/cli `rex forward close`
-          result.forwards_closed = ids
+        if result.leftover_path then
+          result.note = result.note .. ". Git could not delete everything: remove what is left in " .. entry.path
         end
-
-        -- 4. Panes last. docs: reference/lua rex.session.close_window (observed to close every block)
-        if entry.window_id then
-          local _, err = rex.session.close_window{ session_id = entry.session_id, window_id = entry.window_id }
-          result.closed = err == nil
-          result.close_error = err -- already-closed windows/sessions land here; not fatal
+        for owner, owned in pairs(by_session) do
+          if #owned > 0 then
+            -- docs: reference/cli `rex forward close`
+            rex.exec({ rex_bin, "forward", "close", "--session", owner, unpack(owned) }, { env = env })
+          end
         end
+        if #ids > 0 then result.forwards_closed = ids end
         return result
       end)
+
+      -- Last, and with the registry lock released: when teardown runs from a
+      -- pane of this window, closing it kills the action on the spot.
+      -- docs: reference/lua rex.session.close_window (observed to close every block)
+      if entry.window_id then
+        local _, err = attempt(rex.session.close_window, { session_id = sid, window_id = entry.window_id })
+        result.closed = err == nil
+        result.close_error = err -- already-closed windows/sessions land here; not fatal
+      end
+      return result
     end,
   }
 end
