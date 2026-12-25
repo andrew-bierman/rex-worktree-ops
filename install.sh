@@ -58,8 +58,9 @@ fi
 git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q "$TARGET"
 echo "==> installed rex-worktree-ops $REF ($(git -C "$PLUGIN_DIR" rev-parse --short HEAD)) in $PLUGIN_DIR"
 
-# Lua comment lines (leading --) do not count as loading the plugin.
-if [ -f "$INIT" ] && grep -Ev '^[[:space:]]*--' "$INIT" | grep -q 'rex_worktree_ops'; then
+# Lua comment lines (leading --) do not count as loading the plugin. Not grep -q:
+# it exits on the first match, and under pipefail the SIGPIPE reads as "no match".
+if [ -f "$INIT" ] && grep -Ev '^[[:space:]]*--' "$INIT" | grep 'rex_worktree_ops' >/dev/null; then
   echo "==> $INIT already loads rex_worktree_ops; left unchanged"
 else
   echo "==> add this to $INIT (the installer never edits it):"

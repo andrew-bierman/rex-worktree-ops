@@ -5,22 +5,27 @@
 -- is unbounded by config. See README "Limitations".
 local M = {}
 
-local function git(cfg, dir, argv)
+local function git(cfg, dir, argv, timeout)
   local cmd = { "git", "-C", dir }
   for _, a in ipairs(argv) do cmd[#cmd + 1] = a end
   -- docs: reference/lua rex.exec (argv list, opts.timeout, result.ok/code/stdout)
-  local r, err = rex.exec(cmd, { timeout = cfg.git_timeout })
+  local r, err = rex.exec(cmd, { timeout = timeout or cfg.git_timeout })
   if not r then return { ok = false, code = -1, stdout = "", stderr = err or "git did not run" } end
   r.stdout = (r.stdout or ""):gsub("%s+$", "")
   r.stderr = (r.stderr or ""):gsub("%s+$", "")
   return r
 end
 
+-- Checkout and removal scale with the size of the tree, and killing either
+-- halfway leaves a state only a person can sort out.
+local function tree_timeout(cfg) return math.max(cfg.git_timeout, 20) end
+
 function M.definite_refusal(result)
-  -- Git uses 128 for fatal errors. Treat transport errors, timeouts and
-  -- signal-derived statuses as uncertain.
+  -- Git uses 128 for fatal errors and 255 (-1) when `worktree remove` cannot
+  -- delete every file. Treat transport errors, timeouts and signal-derived
+  -- statuses as uncertain.
   return not result.ok and not result.timed_out and not result.cancelled
-    and type(result.code) == "number" and result.code > 0 and result.code <= 128
+    and type(result.code) == "number" and result.code > 0 and (result.code <= 128 or result.code == 255)
 end
 
 -- Main repository root for any directory inside a repo or one of its worktrees.
@@ -101,7 +106,11 @@ end
 function M.base_ref(cfg, repo)
   if cfg.base_ref and cfg.base_ref ~= "HEAD" then return cfg.base_ref end
   local r = git(cfg, repo, { "symbolic-ref", "--short", "refs/remotes/origin/HEAD" })
-  if r.ok and r.stdout ~= "" then return r.stdout end
+  -- origin/HEAD outlives the branch it names when the remote renames it.
+  if r.ok and r.stdout ~= ""
+    and git(cfg, repo, { "rev-parse", "--verify", "--quiet", "refs/remotes/" .. r.stdout }).ok then
+    return r.stdout
+  end
   for _, b in ipairs({ "main", "master" }) do
     if git(cfg, repo, { "rev-parse", "--verify", "--quiet", "refs/heads/" .. b }).ok then return b end
   end
@@ -110,12 +119,13 @@ end
 
 -- Local branches plus origin branches that have no local twin.
 function M.branches(cfg, repo)
-  local r = git(cfg, repo, { "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin" })
+  -- Full names: refname:short turns a branch that shares a tag's name into heads/<name>.
+  local r = git(cfg, repo, { "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin" })
   local seen, list = {}, {}
   if not r.ok then return list end
   for name in r.stdout:gmatch("[^\n]+") do
-    name = name:gsub("^origin/", "")
-    if name ~= "HEAD" and name ~= "origin" and not seen[name] then
+    name = name:gsub("^refs/heads/", ""):gsub("^refs/remotes/origin/", "")
+    if name ~= "HEAD" and not seen[name] then
       seen[name] = true
       list[#list + 1] = name
     end
@@ -124,22 +134,31 @@ function M.branches(cfg, repo)
   return list
 end
 
-function M.branch_exists(cfg, repo, branch)
-  for _, ref in ipairs({ "refs/heads/" .. branch, "refs/remotes/origin/" .. branch }) do
-    if git(cfg, repo, { "rev-parse", "--verify", "--quiet", ref }).ok then return true end
+-- How to check out `branch`: "existing" (local), "remote" (only on origin) or
+-- "new". show-ref matches whole ref names; rev-parse would also accept
+-- main~1, which `worktree add` turns into a detached checkout.
+function M.branch_mode(cfg, repo, branch)
+  if git(cfg, repo, { "show-ref", "--verify", "--quiet", "refs/heads/" .. branch }).ok then return "existing" end
+  if branch ~= "HEAD"
+    and git(cfg, repo, { "show-ref", "--verify", "--quiet", "refs/remotes/origin/" .. branch }).ok then
+    return "remote"
   end
-  return false
+  return "new"
 end
 
--- Creates the worktree. mode: "new" (branch from base) or "existing".
+-- Creates the worktree. mode: see branch_mode.
 function M.add_worktree(cfg, repo, path, branch, mode, base)
   local argv
   if mode == "new" then
     argv = { "worktree", "add", "-b", branch, path, base }
+  elseif mode == "remote" then
+    -- Spelled out because git's own guess fails when another remote has the
+    -- branch, and picks a tag of the same name over it.
+    argv = { "worktree", "add", "--track", "-b", branch, path, "refs/remotes/origin/" .. branch }
   else
-    argv = { "worktree", "add", path, branch } -- git DWIM tracks origin/<branch>
+    argv = { "worktree", "add", path, branch }
   end
-  return git(cfg, repo, argv)
+  return git(cfg, repo, argv, tree_timeout(cfg))
 end
 
 -- Branch names checked out in any worktree of the repo.
@@ -179,6 +198,42 @@ function M.dirty(cfg, path)
   return true, n .. " changed or untracked path(s)"
 end
 
+-- Tracked files whose edits git was told not to report (skip-worktree or
+-- assume-unchanged). `git status` and `git worktree remove` both overlook
+-- them. Returns a list of paths that differ from the index, or nil, err.
+function M.hidden_edits(cfg, path)
+  local r = git(cfg, path, { "ls-files", "-v", "-z" })
+  if not r.ok then return nil, r.stderr end
+  local flagged = {}
+  for tag, name in r.stdout:gmatch("(%a) ([^%z]+)%z") do
+    if tag == "S" or tag:match("%l") then
+      -- Sparse checkouts flag files that are not on disk: nothing to lose there.
+      local f = io.open(path .. "/" .. name, "rb")
+      if f then
+        f:close()
+        flagged[#flagged + 1] = name
+      end
+    end
+  end
+  local edited = {}
+  for first = 1, #flagged, 200 do
+    local names = { unpack(flagged, first, math.min(first + 199, #flagged)) }
+    local staged = git(cfg, path, { "--literal-pathspecs", "ls-files", "-s", "-z", "--", unpack(names) })
+    if not staged.ok then return nil, staged.stderr end
+    local index = {}
+    for id, name in staged.stdout:gmatch("%d+ (%x+) %d\t([^%z]+)%z") do index[name] = id end
+    local hashed = git(cfg, path, { "hash-object", "--", unpack(names) })
+    if not hashed.ok then return nil, hashed.stderr end
+    local i = 0
+    for id in hashed.stdout:gmatch("%x+") do
+      i = i + 1
+      if index[names[i]] ~= id then edited[#edited + 1] = names[i] end
+    end
+    if i ~= #names then return nil, "cannot compare files hidden by skip-worktree or assume-unchanged" end
+  end
+  return edited
+end
+
 -- Gitignored paths in the worktree (.env, local DB files, node_modules...).
 -- `git status --porcelain` omits them and `git worktree remove` deletes them
 -- without --force, so teardown must list them. Returns list (maybe empty) or nil, err.
@@ -195,7 +250,11 @@ end
 -- `base`, tested in the MAIN repo (never against the worktree's own HEAD).
 -- A missing base (nil or "HEAD") means unpushed. pr_head_sha (PR worktrees):
 -- HEAD equal to it counts as no unique work.
+-- Commits on any remote-tracking branch are pushed, whatever the upstream is:
+-- a branch cut from origin/main tracks that, not where it was pushed.
 function M.unpushed(cfg, path, repo, base, pr_head_sha)
+  local on_remote = git(cfg, path, { "rev-list", "--count", "HEAD", "--not", "--remotes" })
+  if on_remote.ok and on_remote.stdout == "0" then return false end
   local r = git(cfg, path, { "rev-list", "--count", "@{u}..HEAD" })
   if r.ok then
     local n = tonumber(r.stdout) or 0
@@ -218,7 +277,7 @@ function M.unpushed(cfg, path, repo, base, pr_head_sha)
 end
 
 function M.remove_worktree(cfg, repo, path)
-  return git(cfg, repo, { "worktree", "remove", path }) -- never --force
+  return git(cfg, repo, { "worktree", "remove", path }, tree_timeout(cfg)) -- never --force
 end
 
 return M

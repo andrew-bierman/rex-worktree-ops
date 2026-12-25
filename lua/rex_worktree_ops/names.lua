@@ -55,6 +55,13 @@ function M.wrap(env_list, argv)
   return cmd
 end
 
+-- Host of a file:// pwd, or nil when it names no host or localhost.
+function M.pwd_host(pwd)
+  local host = type(pwd) == "string" and pwd:match("^file://([^/]*)/")
+  if not host or host == "" or host:lower() == "localhost" then return nil end
+  return host
+end
+
 -- pwd from the terminal `pwd` method is a path or a file:// URL (OSC 7).
 function M.pwd_to_path(pwd)
   if not pwd or pwd == "" then return nil end

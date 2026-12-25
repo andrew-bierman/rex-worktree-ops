@@ -6,4 +6,6 @@ mkdir -p "$TMPDIR"
 rex version
 bash test/amber-compat.sh
 bash test/isolated.sh
+bash test/minimal-path-e2e.sh
+python3 -I test/e2e_rex.py
 python3 -I test/amber-readme-e2e.py

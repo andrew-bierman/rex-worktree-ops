@@ -32,6 +32,7 @@ def run(root, binary, fixture, restart):
     env = {
         "HOME": str(root),
         "REX_TEST_SOCKET": str(root / "rex.sock"),
+        "REX_TEST_BINARY": binary,  # the CLI without the shim's --server
         "PATH": f"{root}/bin:{os.environ.get('PATH', os.defpath)}",
         "SHELL": "/bin/sh",
         "TMPDIR": str(root),
