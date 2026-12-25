@@ -9,3 +9,7 @@ mise run check          # rex config check on test/smoke_init.lua
 mise run install-test   # install.sh against a throwaway config dir (bash and git only)
 mise run test           # check, install-test, then the broader Linux smoke tests
 ```
+
+# Releasing
+
+Bump `M.version` in [lua/rex_worktree_ops/init.lua](lua/rex_worktree_ops/init.lua) in a PR. After it merges and CI passes on `main`, the `release` job tags that commit `vX.Y.Z` and publishes a GitHub release with generated notes. `install.sh` and Amber version ranges pick up the new tag, so merge a bump only when `main` is ready to ship.
