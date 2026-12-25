@@ -44,14 +44,15 @@ All keys are optional.
 | `port_base` | `20000` | First port of block 0. Keep the pool outside `/proc/sys/net/ipv4/ip_local_port_range` (default 32768-60999). `worktree_new` warns on overlap. |
 | `port_block_size` | `10` | Ports per worktree. |
 | `max_worktrees` | `100` | Number of blocks. |
-| `worktree_root` | `<repo>-worktrees` | Worktrees go in `<root>/<slug>`. |
+| `worktree_root` | `<repo>-worktrees` | Worktrees go in `<root>/<slug>`. A relative root is resolved against the main repository; `~` is not expanded. |
 | `base_ref` | origin/HEAD, else main, else master | Where new branches start. With none of these, `worktree_new` fails and asks for `base_ref` (or `base=`). It never falls back to `HEAD`. |
 | `repos` | `{}` | Repos offered when the pane is not in a git repo. |
 | `database_hooks` | `{}` | Optional database setup and teardown argv, keyed by the absolute main repository path. |
-| `commands` | all `nil` | argv per pane role (`agent`, `dev`, `tests`). `nil` is a shell. |
+| `commands` | all `nil` | argv per pane role (`agent`, `dev`, `tests`). `nil` is a shell. `setup` rejects other roles and anything that is not a string argv array. |
 | `env` | `{}` | Extra env vars. Values may use `{slug} {port_base} {db_name} {redis_db}`. |
 | `label_prefix` | `wt` | Pane labels are `<prefix>.<slug>.<role>`. |
-| `opener` | `{ "xdg-open" }` | argv that opens the preview URL. |
+| `opener` | `{ "xdg-open" }` (`{ "/usr/bin/open" }` on macOS) | argv that opens the preview URL. |
+| `rex_bin` | `rex` from `PATH` or a common install directory | Absolute path to the Rex CLI, for servers started with a minimal `PATH`. |
 | `git_timeout` | `8` | Timeout in seconds for each Git call or database hook. |
 | `stale_creating_seconds` | `600` | Age at which `worktree_new` can reap unclaimed, manual-database `creating` entries whose worktree directory never appeared. |
 

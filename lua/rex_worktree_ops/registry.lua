@@ -228,16 +228,28 @@ function M.listening_ports()
 end
 
 -- Lowest free block index whose ports are neither registered nor listening.
+-- Entries keep the range they were given, so after port_base or
+-- port_block_size changes a free index can still overlap a recorded block.
 -- Returns index, port_base or nil, reason.
 function M.allocate(cfg, data, busy)
-  local taken = {}
-  for _, e in pairs(data.entries) do taken[e.index] = true end
+  local taken, ranges = {}, {}
+  for _, e in pairs(data.entries) do
+    if e.index ~= nil then taken[e.index] = true end
+    if type(e.port_base) == "number" then
+      local count = type(e.port_count) == "number" and e.port_count or cfg.port_block_size
+      ranges[#ranges + 1] = { e.port_base, e.port_base + count - 1 }
+    end
+  end
   for i = 0, cfg.max_worktrees - 1 do
     if not taken[i] then
       local base = cfg.port_base + i * cfg.port_block_size
+      local last = base + cfg.port_block_size - 1
       local clash = false
-      for p = base, base + cfg.port_block_size - 1 do
+      for p = base, last do
         if busy[p] then clash = true break end
+      end
+      for _, range in ipairs(ranges) do
+        if base <= range[2] and range[1] <= last then clash = true break end
       end
       if not clash and base + cfg.port_block_size - 1 <= 65535 then return i, base end
     end

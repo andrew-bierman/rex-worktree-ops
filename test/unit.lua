@@ -1185,5 +1185,110 @@ test("worktree_preview reuses resolved rex_bin and tolerates invalid forward ls 
   end)
 end)
 
+test("config.resolve accepts stale_creating_seconds and rejects malformed pane commands", function()
+  assert(config.resolve({}).stale_creating_seconds == 600)
+  assert(config.resolve({ stale_creating_seconds = 60 }).stale_creating_seconds == 60)
+  expect_error("stale_creating_seconds", function() config.resolve({ stale_creating_seconds = "60" }) end)
+  local argv = { "sh", "-c", "exec npm run dev" }
+  local cfg = config.resolve({ commands = { dev = argv } })
+  assert(cfg.commands.dev ~= argv and cfg.commands.dev[3] == "exec npm run dev" and cfg.commands.agent == nil)
+  expect_error("commands dev", function() config.resolve({ commands = { dev = "npm run dev" } }) end)
+  expect_error("commands tests", function() config.resolve({ commands = { tests = { "" } } }) end)
+  expect_error("only agent, dev and tests", function() config.resolve({ commands = { server = { "x" } } }) end)
+  expect_error("commands must be a table", function() config.resolve({ commands = "npm run dev" }) end)
+  assert(config.resolve({ commands = { dev = false } }).commands.dev == nil)
+  expect_error("stale_creating_seconds", function() config.resolve({ stale_creating_seconds = 0 / 0 }) end)
+end)
+
+test("dirty check lists untracked files regardless of status.showUntrackedFiles", function()
+  local original = rex
+  local seen
+  rex = { exec = function(argv)
+    seen = argv
+    return { ok = true, code = 0, stdout = "?? notes.txt\n", stderr = "" }
+  end }
+  local ok, dirty, why = pcall(git.dirty, {}, "/wt")
+  rex = original
+  assert(ok, tostring(dirty))
+  assert(table.concat(seen, " ") == "git -C /wt status --porcelain --untracked-files=normal")
+  assert(dirty == true and why:find("1 changed or untracked", 1, true))
+end)
+
+test("allocate skips recorded blocks after the port configuration changes", function()
+  local data = { version = 1, entries = {
+    b = { slug = "b", index = 1, port_base = 20010, port_count = 10 },
+    legacy = { slug = "legacy", port_base = 20040 },
+  } }
+  -- Wider blocks: index 0 (20000-20019) now overlaps b; index 2 overlaps legacy.
+  local wide = config.resolve({ port_base = 20000, port_block_size = 20, max_worktrees = 10 })
+  local idx, base = registry.allocate(wide, data, {})
+  assert(idx == 3 and base == 20060, tostring(idx) .. " / " .. tostring(base))
+  -- Shifted base: index 0 (20005-20014) overlaps b; index 2 is the first clear block.
+  local shifted = config.resolve({ port_base = 20005, port_block_size = 10, max_worktrees = 10 })
+  idx, base = registry.allocate(shifted, data, {})
+  assert(idx == 2 and base == 20025, tostring(idx) .. " / " .. tostring(base))
+  -- Unchanged configuration still fills the lowest free index.
+  local same = config.resolve({ port_base = 20000, port_block_size = 10, max_worktrees = 10 })
+  idx, base = registry.allocate(same, data, {})
+  assert(idx == 0 and base == 20000)
+end)
+
+test("a relative worktree_root is saved as an absolute path under the repo", function()
+  lifecycle(function(f)
+    f.cfg.database_hooks = {}
+    f.cfg.worktree_root = "wts"
+    local expected = f.repo .. "/wts/topic"
+    local saved_exec, added, removed = rex.exec, nil, nil
+    rex.exec = function(argv, opts)
+      if argv[1] == "git" and argv[4] == "worktree" and argv[5] == "add" then
+        added = argv[8]
+        f.files[expected], f.files[expected .. "/.git"] = "directory", "gitfile"
+        return { ok = true, code = 0, stdout = "", stderr = "" }
+      end
+      if argv[1] == "git" and argv[4] == "worktree" and argv[5] == "remove" then
+        removed = argv[6]
+        f.files[expected], f.files[expected .. "/.git"] = nil, nil
+        return { ok = true, code = 0, stdout = "", stderr = "" }
+      end
+      -- The fixture's read-only git stubs are keyed to its default path.
+      if argv[1] == "git" and argv[3] == expected then
+        argv = { unpack(argv) }
+        argv[3] = f.path
+      end
+      return saved_exec(argv, opts)
+    end
+    local result = f.create()
+    assert(added == expected and f.entry().path == expected and result.path == expected, tostring(added))
+    assert(f.remove().freed.port_base == 20000 and removed == expected and not f.entry())
+  end)
+end)
+
+test("teardown refuses a registration whose saved path is relative", function()
+  lifecycle(function(f)
+    f.cfg.database_hooks = {}
+    f.create()
+    f.edit(function(_, entry) entry.path = "wts/topic" end)
+    f.events = {}
+    local err = expect_error("saved path that is not absolute", f.remove)
+    assert(err:find(f.repo .. "/wts/topic", 1, true), err)
+    assert(f.entry().path == "wts/topic" and #f.events == 0)
+  end)
+end)
+
+test("invalid pull request numbers and option-like refs stop before any reservation", function()
+  lifecycle(function(f)
+    f.cfg.database_hooks = {}
+    local function create(args)
+      return function() return actions.new(f.cfg).run({ session_id = "session" }, args) end
+    end
+    for _, pr in ipairs({ -1, 0, 1.5, 1e30, "0x1F", "#12", "" }) do
+      expect_error("positive pull request number", create({ pr = pr, base = "main" }))
+    end
+    expect_error("refusing base '--lock'", create({ branch = "topic", base = "--lock" }))
+    expect_error("refusing branch '--detach'", create({ branch = "--detach", base = "main" }))
+    assert(not next(f.data().entries) and #f.events == 0)
+  end)
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

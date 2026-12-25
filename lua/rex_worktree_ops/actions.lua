@@ -122,6 +122,18 @@ local function resolve_repo(cfg, ctx, args)
 end
 
 -- Asks which branch or PR to use. Returns branch, mode ("new"|"existing") or nil.
+-- Digits only: "-1", "1e30" or "0x1F" must not reach the fetch refspec.
+local function pr_number(value)
+  if type(value) == "number" and value >= 1 and value < 2 ^ 31 and value % 1 == 0 then
+    return ("%d"):format(value)
+  end
+  if type(value) == "string" then
+    local digits = value:match("^%s*0*(%d+)%s*$")
+    if digits and #digits <= 9 and digits ~= "0" then return digits end
+  end
+  fail("pr must be a positive pull request number")
+end
+
 local function ask_source(cfg, repo)
   -- docs: customize/ui rex.ui.pick / rex.ui.input (UNTESTED live)
   local kind = ui_pick{ title = "New worktree", items = {
@@ -141,14 +153,18 @@ local function ask_source(cfg, repo)
     if b then return b, "existing" end
   else
     local n = ui_input{ title = "Pull request number", confirm = "Fetch" }
-    if tonumber(n) then return "pr:" .. math.floor(tonumber(n)), "pr" end
+    if n == nil or n == "" then return end
+    return "pr:" .. pr_number(n), "pr"
   end
 end
 
+-- A relative root is joined to the repo, which is where `git -C <repo>
+-- worktree add` creates it. Saved paths must be absolute: later checks run
+-- from the Rex server's working directory.
 local function worktree_root(cfg, repo, managed)
   local root = cfg.worktree_root or (repo .. "-worktrees")
-  if not managed then return root end
   if root:sub(1, 1) ~= "/" then root = repo .. "/" .. root end
+  if not managed then return root end
   local created = rex.exec({ "mkdir", "-p", root }, { timeout = cfg.git_timeout })
   if not created or not created.ok then fail("cannot prepare the worktree root: " .. root) end
   local resolved = rex.exec({ "pwd", "-P" }, { cwd = root, timeout = cfg.git_timeout })
@@ -201,8 +217,8 @@ function M.new(cfg)
 
       -- 1. What to check out.
       local branch, mode
-      if args.pr then
-        branch, mode = "pr:" .. args.pr, "pr"
+      if args.pr ~= nil then
+        branch, mode = "pr:" .. pr_number(args.pr), "pr"
       elseif args.branch then
         branch = args.branch
         mode = git.branch_exists(cfg, repo, branch) and "existing" or "new"
@@ -222,6 +238,12 @@ function M.new(cfg)
       if mode == "new" and not base then
         fail("no base ref: the repo has no origin/HEAD, main or master. Set base_ref in setup{} or pass base=REF.")
       end
+      -- Git parses options after positionals: `worktree add <path> --detach`
+      -- or a base of --lock would change what gets created.
+      if branch:sub(1, 1) == "-" then fail("refusing branch '" .. branch .. "': a leading '-' reads as a git option") end
+      if base and base:sub(1, 1) == "-" then
+        fail("refusing base '" .. base .. "': a leading '-' reads as a git option")
+      end
 
       local hooks = config.database_hooks_for(cfg, repo)
       local managed = hooks and hooks.setup ~= nil
@@ -230,7 +252,7 @@ function M.new(cfg)
       local busy = registry.listening_ports()
       return registry.with_lock(cfg, function()
         local data = load_registry(cfg)
-        registry.reap_stale(data, os.time(), cfg.stale_creating_seconds or 600)
+        registry.reap_stale(data, os.time(), cfg.stale_creating_seconds)
         local slug = registry.unique_slug(data, names.slug(branch))
         local index, port_base = registry.allocate(cfg, data, busy)
         if not index then fail(port_base) end
@@ -465,7 +487,7 @@ end
 
 local function pending_recovery(slug, problem)
   fail("retryable: reopen of '" .. slug .. "' needs inspection (" .. tostring(problem)
-    .. "); see Pending reopen recovery in README.md")
+    .. "); see Pending reopen recovery in docs/REFERENCE.md")
 end
 
 local function clear_pending(cfg, slug)
@@ -768,6 +790,14 @@ local function check_worktree(cfg, entry, args)
   if entry.phase == "git_removed" or entry.phase == "database_finished" then
     if entry.database_setup then check_removed(cfg, entry) end
     return false, {}
+  end
+  -- A relative path would be tested against the Rex server's working
+  -- directory and read as "already gone" while the checkout still exists.
+  if type(entry.path) ~= "string" or entry.path:sub(1, 1) ~= "/" then
+    fail("refusing: " .. entry.slug .. " has a saved path that is not absolute ("
+      .. tostring(entry.path) .. "). Earlier versions saved a relative worktree_root as given; the checkout"
+      .. " is normally at " .. tostring(entry.repo) .. "/" .. tostring(entry.path)
+      .. ". Set the entry's path to its absolute location in the registry, then retry.")
   end
   if not entry.database_setup and registry.path_absent(entry.path .. "/.git") then
     return false, {}

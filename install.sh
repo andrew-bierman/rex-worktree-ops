@@ -4,7 +4,7 @@
 # the snippet to add (or notes that init.lua already loads the plugin).
 #   bash install.sh              # latest release tag
 #   REF=v0.1.0 bash install.sh   # a specific tag/branch/commit
-# Env: REX_CONFIG_DIR (default ~/.config/rex), REPO_URL (default the GitHub repo).
+# Env: REX_CONFIG_DIR (default ${XDG_CONFIG_HOME:-~/.config}/rex), REPO_URL (default the GitHub repo).
 # There is no build step, so NO_BUILD=1 is accepted and has no effect.
 set -euo pipefail
 
@@ -18,14 +18,15 @@ Install or update rex-worktree-ops into Rex's plugin directory.
 Never edits init.lua; prints the snippet to add.
   bash install.sh              # latest release tag
   REF=v0.1.0 bash install.sh   # a specific tag/branch/commit
-Env: REX_CONFIG_DIR (default ~/.config/rex), REPO_URL (default the GitHub repo).
+Env: REX_CONFIG_DIR (default ${XDG_CONFIG_HOME:-~/.config}/rex), REPO_URL (default the GitHub repo).
 There is no build step, so NO_BUILD=1 is accepted and has no effect.
 USAGE
     return 0 ;;
 esac
 
 local REPO_URL="${REPO_URL:-https://github.com/andrew-bierman/rex-worktree-ops}"
-local CONFIG_DIR="${REX_CONFIG_DIR:-$HOME/.config/rex}"
+local DEFAULT_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/rex"
+local CONFIG_DIR="${REX_CONFIG_DIR:-$DEFAULT_CONFIG_DIR}"
 local PLUGIN_DIR="$CONFIG_DIR/plugins/rex-worktree-ops"
 local INIT="$CONFIG_DIR/init.lua"
 local REF="${REF:-}" TARGET
@@ -40,7 +41,11 @@ else
   git clone -q "$REPO_URL" "$PLUGIN_DIR"
 fi
 
-# `|| true`: head closing the pipe early must not kill the script under pipefail.
+# `|| true`: head closing the pipe early (or grep matching nothing) must not kill
+# the script under pipefail. Final releases win over pre-releases such as
+# v1.0.0-rc1, which are installed only when pinned with REF or when no final
+# release exists.
+[ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+(\.[0-9]+)*$' | head -n1 || true)"
 [ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n1 || true)"
 [ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" symbolic-ref --short -q refs/remotes/origin/HEAD | sed 's#^origin/##' || true)"
 [ -n "$REF" ] || { echo "could not determine a ref to install; set REF=" >&2; return 1; }
@@ -74,8 +79,16 @@ require("rex_worktree_ops").setup{
 LUA
 fi
 
-if command -v rex >/dev/null && [ "$CONFIG_DIR" = "$HOME/.config/rex" ]; then
-  echo "==> rex config check"; rex config check >/dev/null && echo "    ok."
+if command -v rex >/dev/null && [ "$CONFIG_DIR" = "$DEFAULT_CONFIG_DIR" ]; then
+  echo "==> rex config check"
+  local report
+  if report="$(rex config check 2>&1)"; then
+    echo "    ok."
+  else
+    printf '%s\n' "$report" >&2
+    echo "rex config check failed; the plugin is installed, but fix $INIT before running rex config reload" >&2
+    return 1
+  fi
 fi
 echo "Next: rex config reload"
 }
