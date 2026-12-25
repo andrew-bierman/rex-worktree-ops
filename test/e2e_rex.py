@@ -93,7 +93,7 @@ class Fixture:
     def git(self, *args, cwd=None):
         return subprocess.run(
             ["git", "-C", str(cwd or self.repo), *args],
-            check=True, text=True, capture_output=True, timeout=20,
+            check=True, text=True, capture_output=True, timeout=60,
         ).stdout.strip()
 
     def commit(self, cwd, message="change"):
@@ -564,6 +564,8 @@ def main():
         raise SystemExit("Refusing to run without the disposable Rex fixture")
     os.environ.update({
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        # Throwaway repositories: waiting for the disk only makes a busy machine slower.
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsync", "GIT_CONFIG_VALUE_0": "none",
         "GIT_AUTHOR_NAME": "e2e", "GIT_AUTHOR_EMAIL": "e2e@example.invalid",
         "GIT_COMMITTER_NAME": "e2e", "GIT_COMMITTER_EMAIL": "e2e@example.invalid",
     })

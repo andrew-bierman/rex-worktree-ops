@@ -127,7 +127,7 @@ bash "$ROOT/install.sh" >/dev/null 2>&1
 
 # (m) an early mention in a long init.lua is found: grep -q would close the
 # pipe there and make the check fail under pipefail.
-{ echo 'require("rex_worktree_ops").setup{}'; yes 'local filler = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"' | head -n 5000; } > "$REX_CONFIG_DIR/init.lua"
+{ echo 'require("rex_worktree_ops").setup{}'; printf 'local filler%d = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"\n' {1..5000}; } > "$REX_CONFIG_DIR/init.lua"
 out7="$(bash "$ROOT/install.sh" 2>/dev/null)"
 case "$out7" in *"already loads rex_worktree_ops"*) ;; *) fail "long init.lua: existing setup missed" ;; esac
 echo "INSTALL_SH_OK"
