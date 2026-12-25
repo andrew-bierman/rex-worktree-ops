@@ -41,20 +41,20 @@ All keys are optional.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `data_dir` | `$XDG_DATA_HOME/rex-worktree-ops` | Holds `registry.json`. Absolute or `~/`. |
-| `port_base` | `20000` | First port of block 0. Keep the pool outside `/proc/sys/net/ipv4/ip_local_port_range` (default 32768-60999). `worktree_new` warns on overlap. |
+| `port_base` | `20000` | First port of block 0. Keep the pool outside `/proc/sys/net/ipv4/ip_local_port_range` (default 32768-60999). `worktree_new` warns on overlap. `port_base + max_worktrees * port_block_size - 1` must not exceed 65535. |
 | `port_block_size` | `10` | Ports per worktree. |
 | `max_worktrees` | `100` | Number of blocks. |
 | `worktree_root` | `<repo>-worktrees` | Worktrees go in `<root>/<slug>`. A relative root is resolved against the main repository, `~/` is your home directory, and symlinks are resolved. |
 | `base_ref` | origin/HEAD, else main, else master | Where new branches start. With none of these, `worktree_new` fails and asks for `base_ref` (or `base=`). It never falls back to `HEAD`. |
 | `repos` | `{}` | Repos offered when the pane is not in a git repo. Absolute or `~/` paths. |
-| `database_hooks` | `{}` | Optional database setup and teardown argv, keyed by the absolute main repository path. |
+| `database_hooks` | `{}` | Optional database setup and teardown argv, keyed by the absolute main repository path as Git reports it (symlinks resolved; a trailing slash, `//` and `/./` are normalised). |
 | `commands` | all `nil` | argv per pane role (`agent`, `dev`, `tests`). `nil` is a shell. `setup` rejects other roles and anything that is not a string argv array. |
 | `env` | `{}` | Extra env vars. Values may use `{slug} {port_base} {db_name} {redis_db}`. |
 | `label_prefix` | `wt` | Pane labels are `<prefix>.<slug>.<role>`. No colons. |
 | `opener` | `{ "xdg-open" }` (`{ "/usr/bin/open" }` on macOS) | argv that opens the preview URL. |
 | `rex_bin` | `rex` from `PATH` or a common install directory | Absolute path to the Rex CLI, for servers started with a minimal `PATH`. |
 | `git_timeout` | `8` | Timeout in seconds for each Git call or database hook. `git worktree add` and `remove` get at least 20. |
-| `stale_creating_seconds` | `600` | Age at which `worktree_new` can reap unclaimed, manual-database `creating` entries whose worktree directory never appeared. |
+| `stale_creating_seconds` | `600` | Age at which `worktree_new` can reap manual-database `creating` entries whose worktree directory never appeared: unclaimed ones, and ones a killed action left claimed in phase `git_add` when Git records no worktree at the path. |
 
 Variables injected into the three initial panes: `PORT_BASE`, `PORT` (same as the base), `PORT_RANGE_END`, `DB_NAME` (`wt_<slug>`), `REDIS_DB` (block index mod 16), `REDIS_PREFIX` (`<slug>:`), `WORKTREE_SLUG`, `WORKTREE_PATH`, `WORKTREE_BRANCH`, plus your `env`.
 

@@ -8,6 +8,10 @@
 - `pr-N` branches are read-only fetches of the PR head, not tracking the contributor's fork. Re-running `worktree_new` for a PR force-updates a kept `pr-N` (the old tip stays in the reflog). It refuses if `pr-N` is checked out in another worktree. A clean, review-only PR checkout can be torn down. Any new local commit blocks teardown.
 - The ports view is a palette list. Rex has no panel or status API and no server-wide ports method, so the plugin queries each pane.
 - Empty Lua tables encode as `{}` in JSON, so empty lists in action results appear as `{}`.
+- A worktree with an initialised submodule cannot be torn down: Git refuses `git worktree remove` without `--force`, which the plugin never passes. Teardown stops in phase `git_remove` with the allocation kept. After checking that nothing in the checkout is needed, run `git worktree remove --force <path>` yourself, then `worktree_teardown` again to release the registration.
+- A submodule, or a clone made with `--separate-git-dir`, keeps its git directory apart from its checkout. `worktree_new` refuses there unless `worktree_root` is an absolute path, because the default sibling directory would land inside or beside the git directory.
+- `worktree_new` refuses a new branch whose name is already a tag or a remote-tracking ref (`origin/topic`, `v1.0`). To check out a branch that exists only on a remote other than `origin`, create the local branch first.
+- Teardown treats work as merged when HEAD is contained in the base or, for a branch with file changes, when merging HEAD into the base changes nothing (a squash or rebase merge). The second test needs Git 2.38 or later.
 - Linux only. `ss` and `xdg-open` are assumed. macOS and Windows are untested.
 
 ## Not verified by any test

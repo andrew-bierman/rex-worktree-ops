@@ -246,6 +246,13 @@ local function ask_source(cfg, repo)
   end
 end
 
+-- `git worktree add -b` creates the branch before the checkout, and neither a
+-- failed checkout nor `git worktree remove` deletes it again.
+local function kept_branch(cfg, repo, branch, mode)
+  if mode ~= "new" or git.branch_mode(cfg, repo, branch) ~= "existing" then return "" end
+  return ". The new branch " .. branch .. " was kept (git branch -d " .. branch .. " deletes it)"
+end
+
 -- A relative root is joined to the repo, which is where `git -C <repo>
 -- worktree add` creates it. Saved paths must be absolute: later checks run
 -- from the Rex server's working directory.
@@ -335,6 +342,19 @@ function M.new(cfg)
         fail("refusing base '" .. base .. "': a leading '-' reads as a git option")
       end
 
+      if mode == "new" then
+        local shadowed = git.shadowed_ref(cfg, repo, branch)
+        if shadowed then
+          fail("refusing branch '" .. branch .. "': it would shadow " .. shadowed
+            .. " and make that name ambiguous. Pick another branch name"
+            .. (shadowed:find("^refs/remotes/origin/") and ", or pass the branch without the origin/ prefix." or "."))
+        end
+      end
+      if (not cfg.worktree_root or cfg.worktree_root:sub(1, 1) ~= "/") and git.detached_git_dir(cfg, repo) then
+        fail("this repository keeps its git directory apart from its checkout (a submodule or --separate-git-dir), at "
+          .. repo .. ". Set an absolute worktree_root in setup{} so worktrees are not created inside it.")
+      end
+
       local hooks = config.database_hooks_for(cfg, repo)
       local managed = hooks and hooks.setup ~= nil
       local root = worktree_root(cfg, repo)
@@ -342,7 +362,9 @@ function M.new(cfg)
       local busy = registry.listening_ports()
       return registry.with_lock(cfg, function()
         local data = load_registry(cfg)
-        registry.reap_stale(data, os.time(), cfg.stale_creating_seconds)
+        registry.reap_stale(data, os.time(), cfg.stale_creating_seconds, function(stale)
+          return type(stale.repo) == "string" and git.check_removed(cfg, stale.repo, stale.path) == true
+        end)
         local slug = registry.unique_slug(data, names.slug(branch))
         local index, port_base = registry.allocate(cfg, data, busy)
         if not index then fail(port_base) end
@@ -397,9 +419,11 @@ function M.new(cfg)
                   .. ". Git created the worktree anyway. Run worktree_teardown for this registration."))
               end
             end
-            if none and ((occupied and not managed) or registry.path_absent(entry.path)) then
+            -- No hook has run at this phase, so a managed repository can
+            -- release too: Git refused and does not list the path.
+            if none and (occupied or registry.path_absent(entry.path)) then
               update_entry(cfg, entry, "git_add", disposition, release_entry)
-              fail(lifecycle_error(entry, "git_add", disposition, detail))
+              fail(lifecycle_error(entry, "git_add", disposition, detail .. kept_branch(cfg, repo, branch, mode)))
             end
           end
           fail(lifecycle_error(entry, "git_add", disposition,
@@ -452,7 +476,7 @@ function M.new(cfg)
             local removed, result = pcall(git.remove_worktree, cfg, repo, entry.path)
             if removed and result and result.ok then
               update_entry(cfg, entry, "panes", disposition, release_entry)
-              fail(lifecycle_error(entry, "panes", disposition, detail))
+              fail(lifecycle_error(entry, "panes", disposition, detail .. kept_branch(cfg, repo, branch, mode)))
             end
             if removed and result and git.definite_refusal(result) then
               update_entry(cfg, entry, "panes", disposition, clear_claim)
@@ -938,7 +962,8 @@ local function check_worktree(cfg, entry, args)
       .. " hides from git status: " .. table.concat(hidden, ", ", 1, math.min(#hidden, 8))
       .. (#hidden > 8 and ", ..." or "") .. ". Save or restore them first.")
   end
-  local unpushed, uwhy = git.unpushed(cfg, entry.path, entry.repo, entry.base, entry.pr_head_sha)
+  local unpushed, uwhy = git.unpushed(cfg, entry.path, entry.repo,
+    entry.base or git.base_ref(cfg, entry.repo), entry.pr_head_sha)
   if unpushed then fail("refusing: " .. entry.slug .. " has unpushed work (" .. uwhy .. "). Push or merge it first.") end
   local ignored, ierr = git.ignored(cfg, entry.path)
   if not ignored then fail("cannot list ignored files: " .. tostring(ierr)) end
@@ -1038,7 +1063,10 @@ function M.teardown(cfg)
             -- Git drops its record even when it could not delete every file
             -- (say, root-owned ones a container wrote). That is a removal.
             if not git.check_removed(cfg, entry.repo, entry.path) then
-              stop("git_remove", "git worktree remove failed, nothing closed, allocation kept: " .. r.stderr)
+              stop("git_remove", "git worktree remove failed, nothing closed, allocation kept: " .. r.stderr
+                .. (r.stderr:find("containing submodules", 1, true)
+                  and ". Git never removes a worktree with an initialised submodule without --force; see docs/LIMITATIONS.md"
+                  or ""))
             end
             result.leftover_path = entry.path
           end
@@ -1052,6 +1080,18 @@ function M.teardown(cfg)
           -- The directory was deleted by hand. Drop Git's record too, or it
           -- blocks the next worktree here. A locked one is refused and kept.
           pcall(git.remove_worktree, cfg, entry.repo, entry.path)
+          if not git.check_removed(cfg, entry.repo, entry.path) then
+            result.git_record = "Git still records a worktree at " .. entry.path .. " (it may be locked). Run `git -C "
+              .. entry.repo .. " worktree unlock " .. entry.path .. "` and then `git -C " .. entry.repo
+              .. " worktree prune` before reusing this branch."
+          end
+        elseif not exists and not registry.path_absent(entry.path) then
+          -- No .git file: not a checkout any more, so nothing here was removed.
+          result.leftover_path = entry.path
+          if not git.check_removed(cfg, entry.repo, entry.path) then
+            result.git_record = "Git still records a worktree at " .. entry.path .. ": move what you need out of it,"
+              .. " delete it, then run `git -C " .. entry.repo .. " worktree prune` before reusing this branch"
+          end
         end
 
         if effect == "drop" then
@@ -1083,12 +1123,11 @@ function M.teardown(cfg)
         -- before closing the forwards. A forward stays in the session it was
         -- opened in when the window moves.
         local rex_bin, env = resolve_rex_bin(cfg), rex_env()
-        local ids, by_session = {}, {}
+        local by_session = {}
         for _, owner in ipairs(sid == entry.session_id and { sid } or { sid, entry.session_id }) do
           by_session[owner] = {}
           for _, f in ipairs(forwards(owner, rex_bin, env)) do
             if in_block(entry, forward_port(f)) and f.block_id then
-              ids[#ids + 1] = f.block_id
               table.insert(by_session[owner], f.block_id)
             end
           end
@@ -1101,13 +1140,26 @@ function M.teardown(cfg)
         if result.leftover_path then
           result.note = result.note .. ". Git could not delete everything: remove what is left in " .. entry.path
         end
+        if result.git_record then
+          result.note = result.note .. ". " .. result.git_record
+          result.git_record = nil
+        end
+        local closed = {}
         for owner, owned in pairs(by_session) do
           if #owned > 0 then
             -- docs: reference/cli `rex forward close`
-            rex.exec({ rex_bin, "forward", "close", "--session", owner, unpack(owned) }, { env = env })
+            local ran, r = pcall(rex.exec, { rex_bin, "forward", "close", "--session", owner, unpack(owned) }, { env = env })
+            if ran and r and r.ok then
+              for _, id in ipairs(owned) do closed[#closed + 1] = id end
+            else
+              result.forward_close_error = "could not close forward(s) " .. table.concat(owned, ", ")
+                .. " on the freed port block: close them with `rex forward close`"
+              result.note = result.note .. ". " .. result.forward_close_error
+            end
           end
         end
-        if #ids > 0 then result.forwards_closed = ids end
+        table.sort(closed)
+        if #closed > 0 then result.forwards_closed = closed end
         return result
       end)
 

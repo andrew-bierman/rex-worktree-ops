@@ -29,7 +29,7 @@ git -C "$repo" -c user.name=e2e -c user.email=e2e@example.invalid commit -qm ini
 pass=0
 fail=0
 ok()  { pass=$((pass + 1)); echo "ok   $1"; }
-bad() { fail=$((fail + 1)); echo "FAIL $1"; [[ -n ${2:-} ]] && printf '     %s\n' "$2"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1"; if [[ -n ${2:-} ]]; then printf '     %s\n' "$2"; fi; }
 
 SESSION=""
 cleanup() {

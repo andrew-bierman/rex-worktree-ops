@@ -10,10 +10,8 @@ set -euo pipefail
 
 # Everything lives in main, called on the last line, so a truncated
 # `curl | bash` download cannot run a partial script.
-main() {
-case "${1:-}" in
-  -h|--help)
-    cat <<'USAGE'
+usage() {
+  cat <<'USAGE'
 Install or update rex-worktree-ops into Rex's plugin directory.
 Never edits init.lua; prints the snippet to add.
   bash install.sh              # latest release tag
@@ -21,41 +19,127 @@ Never edits init.lua; prints the snippet to add.
 Env: REX_CONFIG_DIR (default ${XDG_CONFIG_HOME:-~/.config}/rex), REPO_URL (default the GitHub repo).
 There is no build step, so NO_BUILD=1 is accepted and has no effect.
 USAGE
-    return 0 ;;
-esac
+}
 
+main() {
+local arg
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; return 0 ;;
+  esac
+done
+if [ "$#" -gt 0 ]; then
+  echo "install.sh takes no arguments (got: $*); pin a version with REF=<tag|branch|commit>" >&2
+  usage >&2
+  return 2
+fi
+
+local WANT_URL="${REPO_URL:-}"
 local REPO_URL="${REPO_URL:-https://github.com/andrew-bierman/rex-worktree-ops}"
-local DEFAULT_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/rex"
+# XDG: a relative XDG_CONFIG_HOME is invalid and counts as unset.
+local XDG="${XDG_CONFIG_HOME:-}"
+case "$XDG" in /*) ;; *) XDG="" ;; esac
+local DEFAULT_CONFIG_DIR=""
+if [ -n "$XDG" ]; then
+  DEFAULT_CONFIG_DIR="$XDG/rex"
+elif [ -n "${HOME:-}" ]; then
+  DEFAULT_CONFIG_DIR="$HOME/.config/rex"
+fi
 local CONFIG_DIR="${REX_CONFIG_DIR:-$DEFAULT_CONFIG_DIR}"
+[ -n "$CONFIG_DIR" ] || { echo "cannot find the Rex config directory: set REX_CONFIG_DIR, XDG_CONFIG_HOME (absolute) or HOME" >&2; return 1; }
+# The printed package.path must not depend on Rex's working directory.
+case "$CONFIG_DIR" in /*) ;; *) CONFIG_DIR="$PWD/$CONFIG_DIR" ;; esac
+while [ "${CONFIG_DIR%/}" != "$CONFIG_DIR" ]; do CONFIG_DIR="${CONFIG_DIR%/}"; done
+while [ "${DEFAULT_CONFIG_DIR%/}" != "$DEFAULT_CONFIG_DIR" ]; do DEFAULT_CONFIG_DIR="${DEFAULT_CONFIG_DIR%/}"; done
+[ -n "$CONFIG_DIR" ] || { echo "refusing to install into /" >&2; return 1; }
 local PLUGIN_DIR="$CONFIG_DIR/plugins/rex-worktree-ops"
 local INIT="$CONFIG_DIR/init.lua"
-local REF="${REF:-}" TARGET
+local REF="${REF:-}" TARGET="" SHA CREATED=0
+# package.path splits on ; and substitutes ?, and the snippet quotes the path.
+case "$PLUGIN_DIR" in
+  *[\;\?\"\\]*|*$'\n'*)
+    echo "cannot install under $CONFIG_DIR: Lua's package.path cannot hold a path containing ; ? \" \\ or a newline" >&2
+    return 1 ;;
+esac
+case "$REF" in
+  -*) echo "REF must be a tag, branch or commit, not an option: $REF" >&2; return 1 ;;
+esac
 
 command -v git >/dev/null || { echo "git is required" >&2; return 1; }
 command -v ss >/dev/null || echo "warning: ss (iproute2) not found; port allocation needs it at runtime" >&2
 
 mkdir -p "$CONFIG_DIR/plugins"
-if [ -d "$PLUGIN_DIR/.git" ]; then
-  git -C "$PLUGIN_DIR" fetch -q --tags origin
+# An empty directory is a fresh install, as it is for `git clone`.
+if [ ! -L "$PLUGIN_DIR" ] && [ -d "$PLUGIN_DIR" ] && [ -z "$(ls -A "$PLUGIN_DIR")" ]; then
+  rmdir "$PLUGIN_DIR"
+fi
+if [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
+  local top origin
+  top="$(git -C "$PLUGIN_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -z "$top" ] || [ "$top" != "$(cd "$PLUGIN_DIR" && pwd -P)" ]; then
+    echo "$PLUGIN_DIR exists and is not a rex-worktree-ops checkout; move it away and re-run" >&2
+    return 1
+  fi
+  origin="$(git -C "$PLUGIN_DIR" remote get-url origin 2>/dev/null || true)"
+  if [ -n "$WANT_URL" ] && [ "$origin" != "$WANT_URL" ]; then
+    echo "$PLUGIN_DIR was installed from ${origin:-an unknown origin}, not $WANT_URL; remove it and re-run to switch" >&2
+    return 1
+  fi
+  # A checkout would keep or silently drop these; neither is an update.
+  if [ -n "$(git -C "$PLUGIN_DIR" status --porcelain --untracked-files=no)" ]; then
+    echo "$PLUGIN_DIR has local changes; commit or discard them (git -C \"$PLUGIN_DIR\" status) and re-run" >&2
+    return 1
+  fi
+  # --force: a release tag moved upstream must not wedge every later update.
+  # --prune: a branch deleted upstream must stop resolving.
+  git -C "$PLUGIN_DIR" fetch -q --tags --force --prune origin \
+    || { echo "could not fetch updates from $origin" >&2; return 1; }
 else
-  git clone -q "$REPO_URL" "$PLUGIN_DIR"
+  # No checkout until the ref resolves: a failed first install must not leave
+  # the unreleased default branch where init.lua would load it.
+  git clone -q --no-checkout "$REPO_URL" "$PLUGIN_DIR" \
+    || { echo "could not clone $REPO_URL" >&2; rm -rf -- "$PLUGIN_DIR"; return 1; }
+  CREATED=1
 fi
 
 # `|| true`: head closing the pipe early (or grep matching nothing) must not kill
 # the script under pipefail. Final releases win over pre-releases such as
 # v1.0.0-rc1, which are installed only when pinned with REF or when no final
 # release exists.
-[ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+(\.[0-9]+)*$' | head -n1 || true)"
-[ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n1 || true)"
-[ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" symbolic-ref --short -q refs/remotes/origin/HEAD | sed 's#^origin/##' || true)"
-[ -n "$REF" ] || { echo "could not determine a ref to install; set REF=" >&2; return 1; }
+if [ -z "$REF" ]; then
+  REF="$(git -C "$PLUGIN_DIR" tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+(\.[0-9]+)*$' | head -n1 || true)"
+  [ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+(\.[0-9]+)*-' | head -n1 || true)"
+  # A release is the tag, even when a branch of the same name exists.
+  [ -z "$REF" ] || TARGET="refs/tags/$REF"
+  [ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" symbolic-ref --short -q refs/remotes/origin/HEAD | sed 's#^origin/##' || true)"
+fi
+if [ -z "$REF" ]; then
+  echo "could not determine a ref to install; set REF=" >&2
+  [ "$CREATED" = 0 ] || rm -rf -- "$PLUGIN_DIR"
+  return 1
+fi
+if [ -n "$TARGET" ]; then
+  :
+elif git -C "$PLUGIN_DIR" show-ref -q --verify "refs/tags/$REF"; then
+  TARGET="refs/tags/$REF"
 # A branch ref must follow origin, not a stale local branch.
-if git -C "$PLUGIN_DIR" show-ref -q --verify "refs/remotes/origin/$REF"; then
-  TARGET="origin/$REF"
+elif git -C "$PLUGIN_DIR" show-ref -q --verify "refs/remotes/origin/$REF"; then
+  TARGET="refs/remotes/origin/$REF"
 else
   TARGET="$REF"
 fi
-git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q "$TARGET"
+# Resolve to a commit first: `git checkout <name>` falls back to restoring a
+# file or directory of that name and reports success.
+if ! SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "$TARGET^{commit}")"; then
+  echo "REF=$REF is not a tag, branch or commit in $REPO_URL" >&2
+  [ "$CREATED" = 0 ] || rm -rf -- "$PLUGIN_DIR"
+  return 1
+fi
+if ! git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q --detach "$SHA"; then
+  echo "could not check out $REF in $PLUGIN_DIR" >&2
+  [ "$CREATED" = 0 ] || rm -rf -- "$PLUGIN_DIR"
+  return 1
+fi
 echo "==> installed rex-worktree-ops $REF ($(git -C "$PLUGIN_DIR" rev-parse --short HEAD)) in $PLUGIN_DIR"
 
 # Lua comment lines (leading --) do not count as loading the plugin. Not grep -q:

@@ -258,13 +258,18 @@ end
 
 -- Drops "creating" entries older than max_age seconds whose worktree never
 -- appeared (no <path>/.git): an action killed mid-way leaves them behind.
--- Entries whose worktree exists are kept (teardown handles them). Pure file
--- reads, no yield. Returns the reaped slugs; the caller saves.
-function M.reap_stale(data, now, max_age)
+-- Entries whose worktree exists are kept (teardown handles them). Returns the
+-- reaped slugs; the caller saves.
+-- A killed action also leaves its operation claim, which nothing else clears.
+-- The caller holds the registry lock, so a claim this old in phase git_add
+-- (before any hook, window or checkout was recorded) belongs to no live
+-- action. `unlisted(entry)` must then confirm Git records no worktree there.
+function M.reap_stale(data, now, max_age, unlisted)
   local reaped = {}
   for slug, e in pairs(data.entries) do
-    if e.status == "creating" and not e.operation_token and not e.database_setup
-      and now - (e.created_at or 0) > max_age and type(e.path) == "string" and M.path_absent(e.path) then
+    if e.status == "creating" and not e.database_setup
+      and now - (e.created_at or 0) > max_age and type(e.path) == "string" and M.path_absent(e.path)
+      and (not e.operation_token or (e.phase == "git_add" and unlisted ~= nil and unlisted(e) == true)) then
       reaped[#reaped + 1] = slug
     end
   end
