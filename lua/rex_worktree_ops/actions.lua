@@ -993,8 +993,10 @@ local function check_worktree(cfg, entry, args)
       .. " hides from git status: " .. table.concat(hidden, ", ", 1, math.min(#hidden, 8))
       .. (#hidden > 8 and ", ..." or "") .. ". Save or restore them first.")
   end
-  local unpushed, uwhy = git.unpushed(cfg, entry.path, entry.repo,
-    entry.base or git.base_ref(cfg, entry.repo), entry.pr_head_sha)
+  -- A base of HEAD (worktree_new base=HEAD) names no fixed commit and no
+  -- base_ref setting could ever replace it, so it counts as no recorded base.
+  local base = entry.base ~= "HEAD" and entry.base or git.base_ref(cfg, entry.repo)
+  local unpushed, uwhy = git.unpushed(cfg, entry.path, entry.repo, base, entry.pr_head_sha)
   if unpushed then fail("refusing: " .. entry.slug .. " has unpushed work (" .. uwhy .. "). Push or merge it first.") end
   local ignored, ierr = git.ignored(cfg, entry.path)
   if not ignored then fail("cannot list ignored files: " .. tostring(ierr)) end

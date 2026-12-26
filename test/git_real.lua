@@ -115,6 +115,14 @@ H.scenario("base resolution at teardown", function(d)
   okt, err = act("teardown", cfg, { slug = "x", yes = true })
   check("a deleted base is reported as unresolvable, not as unmerged work",
     not okt and has(err, "base ref develop cannot be resolved"), err)
+
+  -- HEAD is no base: it moves with the checkout, and base_ref ignores it too.
+  ok, made = act("new", H.cfg(d), { repo = repo, branch = "from-head", base = "HEAD", focus = false })
+  assert(ok, made)
+  okt, err = act("teardown", H.cfg(d), { slug = "from-head", yes = true })
+  check("a base of HEAD recorded at creation still asks for base_ref", not okt and has(err, "set base_ref"), err)
+  okt, err = act("teardown", H.cfg(d, { base_ref = "trunk" }), { slug = "from-head", yes = true })
+  check("base_ref then settles a worktree created with base=HEAD", okt, err)
 end)
 
 H.scenario("squash merge", function(d)
@@ -475,6 +483,10 @@ H.scenario("configuration paths", function(d)
     ok, cfg = resolve(opts)
     check("setup rejects " .. name, not ok and has(cfg, "rex-worktree-ops:"), cfg)
   end
+  ok, cfg = resolve({ repos = { "/srv/one/", "/srv/two//", "~/three/", "/" } })
+  check("repos lose trailing slashes, which would leave the repository picker without a title",
+    ok and cfg.repos[1] == "/srv/one" and cfg.repos[2] == "/srv/two" and cfg.repos[3] == home .. "/three"
+      and cfg.repos[4] == "/", ok and table.concat(cfg.repos, " ") or cfg)
   ok, cfg = pcall(H.config.resolve, "not a table")
   check("setup rejects a non-table argument", not ok and has(cfg, "expects a table"), cfg)
 end)

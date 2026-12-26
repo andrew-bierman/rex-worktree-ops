@@ -247,7 +247,8 @@ function M.resolve(opts)
     if type(path) ~= "string" or path:sub(1, 1) ~= "/" then
       error("rex-worktree-ops: repos must be a list of absolute or ~/ paths", 2)
     end
-    repos[i] = path
+    -- The picker titles each repository by its last path component.
+    repos[i] = path:match("^/+$") and "/" or (path:gsub("/+$", ""))
   end
   cfg.repos = repos
   for _, key in ipairs({ "data_dir", "worktree_root", "rex_bin" }) do

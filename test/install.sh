@@ -19,7 +19,9 @@ echo two > "$SRC/f"; g commit -qam two; g tag v0.2.0
 export REPO_URL="$SRC" REX_CONFIG_DIR="$W/cfg" NO_BUILD=1
 mkdir -p "$REX_CONFIG_DIR"
 printf -- '-- user line\n' > "$REX_CONFIG_DIR/init.lua"
-before="$(shasum "$REX_CONFIG_DIR/init.lua")"
+# GNU coreutils on Linux, shasum on macOS.
+if command -v sha256sum >/dev/null; then digest() { sha256sum "$1"; }; else digest() { shasum -a 256 "$1"; }; fi
+before="$(digest "$REX_CONFIG_DIR/init.lua")"
 P="$REX_CONFIG_DIR/plugins/rex-worktree-ops"
 
 bash "$ROOT/install.sh" --help >"$W/help"; grep -q 'REX_CONFIG_DIR' "$W/help" || fail "--help"
@@ -30,7 +32,7 @@ echo "$out1" | grep -q 'Next: rex config reload' || fail "missing next step"
 
 bash "$ROOT/install.sh" >/dev/null
 [ "$(git -C "$P" describe --tags)" = v0.2.0 ] || fail "second run changed ref"
-[ "$(shasum "$REX_CONFIG_DIR/init.lua")" = "$before" ] || fail "init.lua was modified"
+[ "$(digest "$REX_CONFIG_DIR/init.lua")" = "$before" ] || fail "init.lua was modified"
 
 REF=v0.1.0 bash "$ROOT/install.sh" >/dev/null
 [ "$(git -C "$P" describe --tags)" = v0.1.0 ] || fail "REF pin ignored"
