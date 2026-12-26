@@ -1440,5 +1440,25 @@ test("fetch_pr gives the network fetch checkout headroom and names a timeout", f
   assert(ok.ok and sha == "abc123")
 end)
 
+test("a corrupt pending-reopen file is reported, not raised, even when the decoder raises", function()
+  local real_open = io.open
+  io.open = function(path, mode)
+    if path:find("%.reopen%.") then
+      local text = "{ not json"
+      return {
+        read = function() return text end,
+        close = function() return true end,
+      }
+    end
+    return real_open(path, mode)
+  end
+  rex = { json = { decode = function() error("private decoder error") end } }
+  local cfg = config.resolve({ data_dir = "/nonexistent/rwo-data" })
+  local ok, pending, err = pcall(registry.pending, cfg, "feat-x")
+  io.open = real_open
+  assert(ok, "registry.pending raised: " .. tostring(pending))
+  assert(pending == nil and type(err) == "string" and err:find("invalid JSON", 1, true), tostring(err))
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

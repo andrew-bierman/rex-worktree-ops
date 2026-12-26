@@ -15,7 +15,10 @@ local function read_json(path)
   local text, read_err = f:read("*a")
   local closed, close_err = f:close()
   if not text or not closed then return nil, "cannot read " .. path .. ": " .. tostring(read_err or close_err) end
-  local data, decode_err = rex.json.decode(text)
+  -- pcall: registry.load guards the decoder the same way, and a corrupt file
+  -- must reach the caller as an error value it can turn into recovery advice.
+  local decoded, data, decode_err = pcall(rex.json.decode, text)
+  if not decoded then data, decode_err = nil, data end
   if type(data) ~= "table" then return nil, "invalid JSON in " .. path .. ": " .. tostring(decode_err) end
   return data
 end
