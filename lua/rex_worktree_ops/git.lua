@@ -202,8 +202,15 @@ function M.fetch_pr(cfg, repo, n)
       .. " is checked out in another worktree. Tear that worktree down (worktree_teardown),"
       .. " or `git -C " .. repo .. " worktree list` to find it, then retry." }
   end
-  local r = git(cfg, repo, { "fetch", "origin", ("+pull/%d/head:%s"):format(n, branch) })
-  if not r.ok then return branch, r end
+  -- A network fetch needs the same headroom as a checkout: the default 8s per
+  -- call kills an ordinary PR fetch of a large repository.
+  local timeout = tree_timeout(cfg)
+  local r = git(cfg, repo, { "fetch", "origin", ("+pull/%d/head:%s"):format(n, branch) }, timeout)
+  if not r.ok then
+    -- A killed fetch prints nothing, which would leave the error blank.
+    if r.timed_out and r.stderr == "" then r.stderr = "timed out after " .. timeout .. "s" end
+    return branch, r
+  end
   local head = git(cfg, repo, { "rev-parse", "--verify", "refs/heads/" .. branch })
   return branch, r, head.ok and head.stdout or nil
 end
