@@ -128,35 +128,3 @@ jobs:
           UNIT: ${{ needs.check.outputs.unit }}
           E2E: ${{ needs.check.outputs.e2e }}
         run: test "$RESULT/$UNIT/$E2E" = success/success/success
-
-  # Merging a new M.version to main releases it: once every job above passes on that commit,
-  # tag it and publish the GitHub release. Any other push finds its tag and does nothing.
-  release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check, factory-proof]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    concurrency:
-      group: release
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Tag and release a new version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(sed -nE 's/^M\.version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' lua/rex_worktree_ops/init.lua)
-          if [[ -z "$version" ]]; then
-            echo "::error::No M.version = \"X.Y.Z\" line in lua/rex_worktree_ops/init.lua"
-            exit 1
-          fi
-          tag="v$version"
-          existing=$(git ls-remote origin "refs/tags/$tag")
-          if [[ -n "$existing" ]]; then
-            echo "$tag already exists. Nothing to release."
-            exit 0
-          fi
-          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes
