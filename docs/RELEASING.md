@@ -47,8 +47,11 @@ To rehearse an upgrade from the verified recovery revision in a fresh clone, run
   : "${approved_commit:?Set approved_commit to the full approved commit SHA}"
   [[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]]
   check_plugin_checkout
-  git -C "$plugin" fetch origin main
-  git -C "$plugin" merge-base --is-ancestor "$approved_commit" FETCH_HEAD
+  git -C "$plugin" fetch --tags origin main
+  # A release tag points at a child of a main commit that only sets the version number.
+  merged="$approved_commit"
+  if [[ -n $(git -C "$plugin" tag --points-at "$approved_commit" 'v*') ]]; then merged="$approved_commit^"; fi
+  git -C "$plugin" merge-base --is-ancestor "$merged" FETCH_HEAD
   previous_commit=$(git -C "$plugin" rev-parse HEAD)
   printf 'Previous plugin checkout %s\n' "$previous_commit"
   git -C "$plugin" checkout --detach "$approved_commit"

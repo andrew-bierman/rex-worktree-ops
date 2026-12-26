@@ -88,6 +88,16 @@ test("names.env_list and wrap preserve paths with spaces", function()
   assert(found_url, "missing templated URL")
 end)
 
+test("env templates keep braces that are not placeholders", function()
+  local cfg = config.resolve({ env = { A = "${HOME}/{slug}", B = "{\"k\":{unknown}}", C = "{port_base}" } })
+  local list = "\n" .. table.concat(names.env_list(cfg, {
+    slug = "s", path = "/p", branch = "b", port_base = 20000, port_count = 10, db_name = "wt_s", redis_db = 0,
+  }), "\n") .. "\n"
+  assert(list:find("\nA=${HOME}/s\n", 1, true), list)
+  assert(list:find('\nB={"k":{unknown}}\n', 1, true), list)
+  assert(list:find("\nC=20000\n", 1, true), list)
+end)
+
 test("config.defaults.opener uses /usr/bin/open on macOS or xdg-open on Linux", function()
   local opener = config.defaults.opener
   assert(type(opener) == "table" and (opener[1] == "/usr/bin/open" or opener[1] == "xdg-open"))
@@ -1403,6 +1413,31 @@ test("worktree_preview opens a new forward instead of reusing one whose client i
     rex.exec = saved_exec
     assert(started == 1 and res.url == "http://127.0.0.1:41001", "started " .. started .. ", url " .. tostring(res.url))
   end)
+end)
+
+test("fetch_pr gives the network fetch checkout headroom and names a timeout", function()
+  local timeouts, fetch_result = {}, nil
+  rex = { exec = function(argv, opts)
+    local sub = argv[4]
+    if sub == "worktree" then return { ok = true, code = 0, stdout = "worktree /r\nbranch refs/heads/main\n" } end
+    if sub == "fetch" then
+      timeouts[#timeouts + 1] = opts.timeout
+      return fetch_result
+    end
+    return { ok = true, code = 0, stdout = "abc123" }
+  end }
+  local cfg = { git_timeout = 8 }
+  fetch_result = { ok = false, code = -1, timed_out = true, stdout = "", stderr = "" }
+  local branch, r = git.fetch_pr(cfg, "/r", 7)
+  assert(branch == "pr-7" and not r.ok)
+  assert(timeouts[1] == 20, "fetch used " .. tostring(timeouts[1]) .. "s, expected 20s")
+  assert(r.stderr:find("timed out after 20s", 1, true), "blank timeout error: " .. r.stderr)
+  cfg.git_timeout = 45
+  git.fetch_pr(cfg, "/r", 7)
+  assert(timeouts[2] == 45, "a larger git_timeout must still win")
+  fetch_result = { ok = true, code = 0, stdout = "", stderr = "" }
+  local _, ok, sha = git.fetch_pr(cfg, "/r", 7)
+  assert(ok.ok and sha == "abc123")
 end)
 
 print(string.format("\n%d passed, %d failed", pass, fail))

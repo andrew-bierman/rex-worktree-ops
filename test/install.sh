@@ -237,4 +237,15 @@ REX_CONFIG_DIR="$W/cfg10" bash "$ROOT/install.sh" >/dev/null 2>"$W/err" || fail 
 before_head="$(head_of "$W/cfg9/plugins/rex-worktree-ops")"
 expect_fail "other origin, default REPO_URL" 'was installed from' env -u REPO_URL bash "$ROOT/install.sh"
 [ "$(head_of "$W/cfg9/plugins/rex-worktree-ops")" = "$before_head" ] || fail "other origin was still updated"
+
+# (ab) a first install killed between clone and checkout is finished by a re-run,
+# not reported as local changes; deleting every file by hand keeps the index.
+P11="$W/cfg11/plugins/rex-worktree-ops"
+mkdir -p "$W/cfg11/plugins"
+git clone -q --no-checkout "$SRC" "$P11"
+REX_CONFIG_DIR="$W/cfg11" bash "$ROOT/install.sh" >/dev/null 2>"$W/err" || fail "interrupted install wedged: $(cat "$W/err")"
+[ "$(head_of "$P11")" = "$(git -C "$SRC" rev-parse 'refs/tags/v1.0^{commit}')" ] && [ -f "$P11/f" ] \
+  || fail "interrupted install was not completed"
+rm -f -- "$P11/f"
+expect_fail "deleted files" 'has local changes' env REX_CONFIG_DIR="$W/cfg11" bash "$ROOT/install.sh"
 echo "INSTALL_SH_OK"
