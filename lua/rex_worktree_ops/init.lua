@@ -5,7 +5,7 @@ local actions = require("rex_worktree_ops.actions")
 
 local M = {}
 
-M.version = "0.0.0"
+M.version = "0.2.8"
 M.action_names = { "worktree_new", "worktree_open", "worktree_ports", "worktree_preview", "worktree_teardown" }
 
 -- Defines the actions. Top level of the config file must stay free of side
