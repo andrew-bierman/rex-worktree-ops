@@ -1,0 +1,6 @@
+{
+  "kind": "package",
+  "start": "0.2.3",
+  "files": [{ "file": "lua/rex_worktree_ops/init.lua", "match": "^M\\.version = \"([^\"]+)\"$" }],
+  "dispatch": [{ "workflow": "release.yml" }]
+}

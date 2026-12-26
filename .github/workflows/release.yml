@@ -1,0 +1,27 @@
+# Publishes the GitHub release for a version tag. version.yml starts it on each new tag.
+# By hand: gh workflow run release.yml --ref vX.Y.Z
+name: Release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -nE 's/^M\.version = "([^"]+)"$/\1/p' lua/rex_worktree_ops/init.lua)
+          if [[ $GITHUB_REF_TYPE != tag || $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::Run this on a version tag. $GITHUB_REF_TYPE $GITHUB_REF_NAME holds version $version."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
