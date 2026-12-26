@@ -303,12 +303,13 @@ end
 -- `git status --porcelain` omits them and `git worktree remove` deletes them
 -- without --force, so teardown must list them. Returns list (maybe empty) or nil, err.
 function M.ignored(cfg, path)
-  local r = git(cfg, path, { "ls-files", "--others", "--ignored", "--exclude-standard", "--directory",
+  -- -z: otherwise git quotes a name with non-ASCII bytes or a newline as "\303\251.log".
+  local r = git(cfg, path, { "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
     "--no-empty-directory" })
   if not r.ok then return nil, r.stderr end
   -- A directory holding only ignored files is listed along with its files.
   local list, dirs = {}, {}
-  for line in r.stdout:gmatch("[^\n]+") do
+  for line in r.stdout:gmatch("[^%z]+") do
     local inside = false
     for _, dir in ipairs(dirs) do
       if line:sub(1, #dir) == dir then inside = true break end
