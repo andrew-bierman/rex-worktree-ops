@@ -88,6 +88,16 @@ test("names.env_list and wrap preserve paths with spaces", function()
   assert(found_url, "missing templated URL")
 end)
 
+test("env templates keep braces that are not placeholders", function()
+  local cfg = config.resolve({ env = { A = "${HOME}/{slug}", B = "{\"k\":{unknown}}", C = "{port_base}" } })
+  local list = "\n" .. table.concat(names.env_list(cfg, {
+    slug = "s", path = "/p", branch = "b", port_base = 20000, port_count = 10, db_name = "wt_s", redis_db = 0,
+  }), "\n") .. "\n"
+  assert(list:find("\nA=${HOME}/s\n", 1, true), list)
+  assert(list:find('\nB={"k":{unknown}}\n', 1, true), list)
+  assert(list:find("\nC=20000\n", 1, true), list)
+end)
+
 test("config.defaults.opener uses /usr/bin/open on macOS or xdg-open on Linux", function()
   local opener = config.defaults.opener
   assert(type(opener) == "table" and (opener[1] == "/usr/bin/open" or opener[1] == "xdg-open"))
