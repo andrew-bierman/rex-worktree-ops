@@ -217,4 +217,15 @@ grep -x 'config check' "$W/rex.calls" >/dev/null || fail "trailing slash skipped
 (cd "$W" && env -u REX_CONFIG_DIR HOME="$W/home" XDG_CONFIG_HOME=relxdg PATH="$W/bin:$PATH" bash "$ROOT/install.sh" >/dev/null 2>&1)
 [ ! -e "$W/relxdg" ] || fail "relative XDG_CONFIG_HOME was used"
 expect_fail "no HOME and no config dir" 'cannot find the Rex config directory' env -u HOME -u XDG_CONFIG_HOME -u REX_CONFIG_DIR bash "$ROOT/install.sh"
+# (y) a first install killed between clone and checkout is finished by a re-run,
+# not reported as local changes.
+P9="$W/cfg9/plugins/rex-worktree-ops"
+mkdir -p "$W/cfg9/plugins"
+git clone -q --no-checkout "$SRC" "$P9"
+REX_CONFIG_DIR="$W/cfg9" bash "$ROOT/install.sh" >/dev/null 2>"$W/err" || fail "interrupted install wedged: $(cat "$W/err")"
+[ "$(head_of "$P9")" = "$(git -C "$SRC" rev-parse 'refs/tags/v1.0^{commit}')" ] && [ -f "$P9/f" ] \
+  || fail "interrupted install was not completed"
+# Deleting every file by hand keeps the index, so it is still a local change.
+rm -f -- "$P9/f"
+expect_fail "deleted files" 'has local changes' env REX_CONFIG_DIR="$W/cfg9" bash "$ROOT/install.sh"
 echo "INSTALL_SH_OK"

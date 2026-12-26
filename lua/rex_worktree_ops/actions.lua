@@ -232,7 +232,15 @@ local function ask_source(cfg, repo)
   if not kind then return end
   if kind == "new" then
     local b = ui_input{ title = "New branch name", placeholder = "feature/…", confirm = "Create" }
-    if b and b ~= "" then return b, "new" end
+    if not b or b == "" then return end
+    -- `add -b` would refuse a local name, and for an origin-only name would
+    -- start an unrelated branch from the base that cannot be pushed to it.
+    local mode = git.branch_mode(cfg, repo, b)
+    if mode ~= "new" then
+      fail("branch '" .. b .. (mode == "remote" and "' exists on origin" or "' already exists")
+        .. "; pick 'Existing branch' or another name")
+    end
+    return b, "new"
   elseif kind == "existing" then
     local items = {}
     for _, b in ipairs(git.branches(cfg, repo)) do items[#items + 1] = { id = b, icon = "branch" } end
@@ -249,7 +257,7 @@ end
 -- `git worktree add -b` creates the branch before the checkout, and neither a
 -- failed checkout nor `git worktree remove` deletes it again.
 local function kept_branch(cfg, repo, branch, mode)
-  if mode ~= "new" or git.branch_mode(cfg, repo, branch) ~= "existing" then return "" end
+  if (mode ~= "new" and mode ~= "remote") or git.branch_mode(cfg, repo, branch) ~= "existing" then return "" end
   return ". The new branch " .. branch .. " was kept (git branch -d " .. branch .. " deletes it)"
 end
 

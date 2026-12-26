@@ -17,8 +17,11 @@ function M.db_name(slug)
   return "wt_" .. slug:gsub("%-", "_")
 end
 
+-- Unknown names stay as written: "${HOME}" or JSON is not a placeholder.
 local function expand(template, vars)
-  return (template:gsub("{([%w_]+)}", function(k) return tostring(vars[k] or "") end))
+  return (template:gsub("{([%w_]+)}", function(k)
+    if vars[k] ~= nil then return tostring(vars[k]) end
+  end))
 end
 
 -- Sorted list of "K=V" strings injected into every pane via `env`.

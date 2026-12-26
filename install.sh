@@ -54,7 +54,7 @@ while [ "${DEFAULT_CONFIG_DIR%/}" != "$DEFAULT_CONFIG_DIR" ]; do DEFAULT_CONFIG_
 [ -n "$CONFIG_DIR" ] || { echo "refusing to install into /" >&2; return 1; }
 local PLUGIN_DIR="$CONFIG_DIR/plugins/rex-worktree-ops"
 local INIT="$CONFIG_DIR/init.lua"
-local REF="${REF:-}" TARGET="" SHA CREATED=0
+local REF="${REF:-}" TARGET="" SHA CREATED=0 FORCE=()
 # package.path splits on ; and substitutes ?, and the snippet quotes the path.
 case "$PLUGIN_DIR" in
   *[\;\?\"\\]*|*$'\n'*)
@@ -85,8 +85,12 @@ if [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
     echo "$PLUGIN_DIR was installed from ${origin:-an unknown origin}, not $WANT_URL; remove it and re-run to switch" >&2
     return 1
   fi
+  # A clone killed before its first checkout has no index and no files, which
+  # status reports as every file deleted. There is nothing local to keep.
+  if [ ! -e "$PLUGIN_DIR/.git/index" ] && [ "$(ls -A "$PLUGIN_DIR")" = .git ]; then
+    FORCE=(--force)
   # A checkout would keep or silently drop these; neither is an update.
-  if [ -n "$(git -C "$PLUGIN_DIR" status --porcelain --untracked-files=no)" ]; then
+  elif [ -n "$(git -C "$PLUGIN_DIR" status --porcelain --untracked-files=no)" ]; then
     echo "$PLUGIN_DIR has local changes; commit or discard them (git -C \"$PLUGIN_DIR\" status) and re-run" >&2
     return 1
   fi
@@ -135,7 +139,7 @@ if ! SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "$TARGET^{commit}")"
   [ "$CREATED" = 0 ] || rm -rf -- "$PLUGIN_DIR"
   return 1
 fi
-if ! git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q --detach "$SHA"; then
+if ! git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q ${FORCE[@]+"${FORCE[@]}"} --detach "$SHA"; then
   echo "could not check out $REF in $PLUGIN_DIR" >&2
   [ "$CREATED" = 0 ] || rm -rf -- "$PLUGIN_DIR"
   return 1

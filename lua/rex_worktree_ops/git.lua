@@ -3,6 +3,8 @@
 -- NOT keep a whole action inside the 30s limit for config-file actions
 -- (docs: customize/actions): worktree_new chains several calls, so the total
 -- is unbounded by config. See README "Limitations".
+local registry = require("rex_worktree_ops.registry")
+
 local M = {}
 
 local function git(cfg, dir, argv, timeout)
@@ -227,11 +229,9 @@ function M.hidden_edits(cfg, path)
   for tag, name in r.stdout:gmatch("(%a) ([^%z]+)%z") do
     if tag == "S" or tag:match("%l") then
       -- Sparse checkouts flag files that are not on disk: nothing to lose there.
-      local f = io.open(path .. "/" .. name, "rb")
-      if f then
-        f:close()
-        flagged[#flagged + 1] = name
-      end
+      -- Not io.open: it follows a symlink and needs read permission, so a
+      -- retargeted link to nothing or an unreadable file would look absent.
+      if not registry.path_absent(path .. "/" .. name) then flagged[#flagged + 1] = name end
     end
   end
   local edited = {}

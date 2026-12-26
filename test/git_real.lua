@@ -204,6 +204,58 @@ H.scenario("managed repository with an occupied path", function(d)
     and count(H.entries(cfg)) == 0, err)
 end)
 
+H.scenario("hidden edits that cannot be opened", function(d)
+  local repo = H.repo(d .. "/repo")
+  sh("ln -s file.txt " .. q(repo .. "/link") .. " && echo keep > " .. q(repo .. "/secret"))
+  gitc(repo, "add -A")
+  gitc(repo, "commit -qm setup")
+  local cfg = H.cfg(d)
+  local ok, made = act("new", cfg, { repo = repo, branch = "t", focus = false })
+  assert(ok, made)
+  gitc(made.path, "update-index --skip-worktree -- link secret")
+  sh("ln -sfn not-there " .. q(made.path .. "/link"))
+  local okt, err = act("teardown", cfg, { slug = "t", yes = true })
+  check("a hidden symlink retargeted to a missing file refuses teardown",
+    not okt and has(err, "git status: link") and H.exists(made.path .. "/link"), okt and "removed" or err)
+  if okt then return end
+  sh("ln -sfn file.txt " .. q(made.path .. "/link") .. " && echo edit > " .. q(made.path .. "/secret")
+    .. " && chmod 000 " .. q(made.path .. "/secret"))
+  okt, err = act("teardown", cfg, { slug = "t", yes = true })
+  sh("test ! -e " .. q(made.path .. "/secret") .. " || chmod 644 " .. q(made.path .. "/secret"))
+  -- root reads any mode, and then the edit is named instead.
+  check("a hidden edit in an unreadable file refuses teardown",
+    not okt and H.exists(made.path .. "/secret"), okt and "removed" or err)
+end)
+
+H.scenario("New branch prompt with a taken name", function(d, world)
+  local repo, origin = cloned(d)
+  gitc(repo, "branch mine")
+  gitc(origin, "branch theirs")
+  gitc(repo, "fetch -q")
+  local cfg = H.cfg(d)
+  world.pick = function() return "new" end
+  for name, where in pairs({ mine = "already exists", theirs = "exists on origin" }) do
+    rex.ui.input = function() return name end
+    local ok, err = act("new", cfg, { repo = repo, focus = false })
+    check("New branch '" .. name .. "' is refused without suggesting its deletion",
+      not ok and has(err, where) and not has(err, "branch -d") and count(H.entries(cfg)) == 0, err)
+  end
+  check("the refused names leave no worktree and no extra branch",
+    branch_exists(repo, "mine") and not branch_exists(repo, "theirs") and not H.exists(d .. "/managed/mine"))
+end)
+
+H.scenario("refused checkout of an origin branch", function(d)
+  local repo, origin = cloned(d)
+  gitc(origin, "branch topic")
+  gitc(repo, "fetch -q")
+  local cfg = H.cfg(d)
+  sh("mkdir -p " .. q(d .. "/managed/topic") .. " && echo keep > " .. q(d .. "/managed/topic/keep"))
+  local ok, err = act("new", cfg, { repo = repo, branch = "topic", focus = false })
+  local kept = branch_exists(repo, "topic")
+  check("a tracking branch left by a refused creation is named",
+    not ok and (not kept or has(err, "new branch topic was kept")), err)
+end)
+
 H.scenario("window failure rollback", function(d, world)
   local repo, cfg = H.repo(d .. "/repo"), H.cfg(d)
   world.new_window = function() return nil, "fixture window refusal", true end
