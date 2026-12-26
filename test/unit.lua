@@ -1305,5 +1305,30 @@ test("invalid pull request numbers and option-like refs stop before any reservat
   end)
 end)
 
+test("fetch_pr gives the network fetch checkout headroom and names a timeout", function()
+  local timeouts, fetch_result = {}, nil
+  rex = { exec = function(argv, opts)
+    local sub = argv[4]
+    if sub == "worktree" then return { ok = true, code = 0, stdout = "worktree /r\nbranch refs/heads/main\n" } end
+    if sub == "fetch" then
+      timeouts[#timeouts + 1] = opts.timeout
+      return fetch_result
+    end
+    return { ok = true, code = 0, stdout = "abc123" }
+  end }
+  local cfg = { git_timeout = 8 }
+  fetch_result = { ok = false, code = -1, timed_out = true, stdout = "", stderr = "" }
+  local branch, r = git.fetch_pr(cfg, "/r", 7)
+  assert(branch == "pr-7" and not r.ok)
+  assert(timeouts[1] == 20, "fetch used " .. tostring(timeouts[1]) .. "s, expected 20s")
+  assert(r.stderr:find("timed out after 20s", 1, true), "blank timeout error: " .. r.stderr)
+  cfg.git_timeout = 45
+  git.fetch_pr(cfg, "/r", 7)
+  assert(timeouts[2] == 45, "a larger git_timeout must still win")
+  fetch_result = { ok = true, code = 0, stdout = "", stderr = "" }
+  local _, ok, sha = git.fetch_pr(cfg, "/r", 7)
+  assert(ok.ok and sha == "abc123")
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)
