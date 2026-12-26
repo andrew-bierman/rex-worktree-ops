@@ -19,6 +19,8 @@ rex.ui.pick = function(spec)
 end
 
 local db = plugin .. "/test/isolated-db-fixture.sh"
+-- A suite can name a helper that does not exist to stand in for a typo.
+local helper = os.getenv("WORKTREE_FIXTURE_HELPER") or "bash"
 local function pane_command(role)
   return { "sh", "-eu", "-c", [[
     if [ "$WORKTREE_SLUG" != default ]; then
@@ -37,8 +39,8 @@ wt.setup{
   env = { DB_NAME = "manual_override" },
   database_hooks = {
     [fixture .. "/repo"] = {
-      setup = { "bash", db, "setup", "literal space", "", "$HOME; $(false) *" },
-      teardown = { "bash", db, "teardown", "literal space", "", "$HOME; $(false) *" },
+      setup = { helper, db, "setup", "literal space", "", "$HOME; $(false) *" },
+      teardown = { helper, db, "teardown", "literal space", "", "$HOME; $(false) *" },
     },
   },
   commands = {

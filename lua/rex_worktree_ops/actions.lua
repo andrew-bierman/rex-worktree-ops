@@ -2,7 +2,8 @@
 -- a rex.action spec. Docs: customize/actions (spec, args, ctx), customize/ui
 -- (rex.ui.input / rex.ui.pick; prompts only work inside an action's run).
 --
--- UNTESTED against a live UI: every rex.ui prompt and the 30s action limit.
+-- UNTESTED against a live UI: every rex.ui prompt. Under `rex do` on Rex 1.0.1 a
+-- creation slower than the 30s action limit completes (test/e2e_rex.py slow_creation).
 -- The smoke tests pass args so no prompt ever opens; see README "Untested".
 local names = require("rex_worktree_ops.names")
 local config = require("rex_worktree_ops.config")
@@ -349,6 +350,14 @@ function M.new(cfg)
       if base and base:sub(1, 1) == "-" then
         fail("refusing base '" .. base .. "': a leading '-' reads as a git option")
       end
+      -- Rex carries arguments as UTF-8 and substitutes U+FFFD for bytes that are
+      -- not: the name that arrived is then not the one that was typed.
+      for name, value in pairs({ branch = branch, base = base, repo = args.repo }) do
+        if value:find("\239\191\189", 1, true) then
+          fail("refusing " .. name .. " '" .. value .. "': it holds the Unicode replacement character, so Rex could not"
+            .. " pass the original bytes. Rename the ref or path to valid UTF-8.")
+        end
+      end
 
       if mode == "new" then
         local shadowed = git.shadowed_ref(cfg, repo, branch)
@@ -365,6 +374,17 @@ function M.new(cfg)
 
       local hooks = config.database_hooks_for(cfg, repo)
       local managed = hooks and hooks.setup ~= nil
+      if not hooks then
+        -- Keys are compared as written. One that reaches this repository
+        -- through a symlink would be skipped in silence.
+        for key in pairs(cfg.database_hooks) do
+          if git.main_repo(cfg, key) == repo then
+            fail("database_hooks key " .. key .. " is another spelling of this repository; use " .. repo)
+          end
+        end
+      end
+      local unavailable = database.unavailable(cfg, repo)
+      if unavailable then fail(unavailable .. "; nothing was created") end
       local root = worktree_root(cfg, repo)
       local registration_id, token = assert(registry.new_id()), assert(registry.new_id())
       local busy = registry.listening_ports()
@@ -869,7 +889,8 @@ function M.preview(cfg)
       local ports, ports_err = pane_ports(sid, dev)
       if not ports then
         fail("cannot read the dev pane of '" .. entry.slug .. "' (" .. ports_err
-          .. "). If its window is closed, run worktree_open slug=" .. entry.slug .. " first.")
+          .. "). If its window is closed, run worktree_open slug=" .. entry.slug
+          .. " first; if only the dev pane was closed, close the window (rex window close) and then run worktree_open.")
       end
       local usable = {}
       for _, port in ipairs(ports) do
@@ -887,7 +908,9 @@ function M.preview(cfg)
       local seen = {}
       for _, f in ipairs(forwards(sid, rex_bin, env)) do
         seen[f.block_id or ""] = true
-        if not url and usable[forward_port(f) or 0] and f.state ~= "orphaned" then
+        -- "away" means the client carrying the forward is gone for now: its
+        -- listener is closed, so the URL would refuse connections.
+        if not url and usable[forward_port(f) or 0] and (f.state == nil or f.state == "active") then
           url = "http://" .. f.listen
         end
       end
@@ -1011,6 +1034,10 @@ function M.teardown(cfg)
       end
       local effect, effect_err = database_effect(cfg, entry)
       if not effect then fail(lifecycle_error(entry, "preflight", "unchanged", effect_err)) end
+      if effect == "drop" then
+        local unavailable = database.unavailable(cfg, entry.repo, "teardown")
+        if unavailable then fail(lifecycle_error(entry, "preflight", "unchanged", unavailable)) end
+      end
       local function preflight(phase)
         local ok, exists, ignored = pcall(check_worktree, cfg, entry, args)
         if not ok then fail(lifecycle_error(entry, phase, effect, exists)) end
@@ -1090,7 +1117,7 @@ function M.teardown(cfg)
           pcall(git.remove_worktree, cfg, entry.repo, entry.path)
           if not git.check_removed(cfg, entry.repo, entry.path) then
             result.git_record = "Git still records a worktree at " .. entry.path .. " (it may be locked). Run `git -C "
-              .. entry.repo .. " worktree unlock " .. entry.path .. "` and then `git -C " .. entry.repo
+              .. git.sq(entry.repo) .. " worktree unlock " .. git.sq(entry.path) .. "` and then `git -C " .. git.sq(entry.repo)
               .. " worktree prune` before reusing this branch."
           end
         elseif not exists and not registry.path_absent(entry.path) then
@@ -1098,7 +1125,7 @@ function M.teardown(cfg)
           result.leftover_path = entry.path
           if not git.check_removed(cfg, entry.repo, entry.path) then
             result.git_record = "Git still records a worktree at " .. entry.path .. ": move what you need out of it,"
-              .. " delete it, then run `git -C " .. entry.repo .. " worktree prune` before reusing this branch"
+              .. " delete it, then run `git -C " .. git.sq(entry.repo) .. " worktree prune` before reusing this branch"
           end
         end
 
@@ -1132,7 +1159,23 @@ function M.teardown(cfg)
         -- opened in when the window moves.
         local rex_bin, env = resolve_rex_bin(cfg), rex_env()
         local by_session = {}
-        for _, owner in ipairs(sid == entry.session_id and { sid } or { sid, entry.session_id }) do
+        -- Look in every session: the recorded session is only the latest one
+        -- (worktree_open rewrites it), so a forward opened before a move or a
+        -- reopen elsewhere would otherwise outlive the allocation.
+        local owners, listed = {}, {}
+        local function add_owner(owner)
+          if is_string(owner) and not listed[owner] then
+            listed[owner] = true
+            owners[#owners + 1] = owner
+          end
+        end
+        add_owner(sid)
+        add_owner(entry.session_id)
+        local others = {}
+        for owner in pairs(sessions() or {}) do others[#others + 1] = owner end
+        table.sort(others)
+        for _, owner in ipairs(others) do add_owner(owner) end
+        for _, owner in ipairs(owners) do
           by_session[owner] = {}
           for _, f in ipairs(forwards(owner, rex_bin, env)) do
             if in_block(entry, forward_port(f)) and f.block_id then
@@ -1153,7 +1196,8 @@ function M.teardown(cfg)
           result.git_record = nil
         end
         local closed = {}
-        for owner, owned in pairs(by_session) do
+        for _, owner in ipairs(owners) do
+          local owned = by_session[owner]
           if #owned > 0 then
             -- docs: reference/cli `rex forward close`
             local ran, r = pcall(rex.exec, { rex_bin, "forward", "close", "--session", owner, unpack(owned) }, { env = env })

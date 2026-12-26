@@ -329,7 +329,7 @@ end)
 test("registry publication checks writes, closes, and rename", function()
   local open, rename, remove, saved_rex = io.open, os.rename, os.remove, rex
   local ok, err = pcall(function()
-    rex = { json = { encode = function() return "{}" end } }
+    rex = { json = { encode = function() return "{}" end, decode = function() return {} end } }
     for _, fault in ipairs({ "write", "close", "rename" }) do
       local renamed, removed_tmp, closed = false, false, false
       io.open = function(path)
@@ -1302,6 +1302,116 @@ test("invalid pull request numbers and option-like refs stop before any reservat
     expect_error("refusing base '--lock'", create({ branch = "topic", base = "--lock" }))
     expect_error("refusing branch '--detach'", create({ branch = "--detach", base = "main" }))
     assert(not next(f.data().entries) and #f.events == 0)
+  end)
+end)
+
+test("registry.save refuses a snapshot that would not read back unchanged", function()
+  local open, rename = io.open, os.rename
+  local opened = false
+  local ok, err = pcall(function()
+    -- Rex 1.0.1 writes U+FFFD for each byte that is not UTF-8.
+    rex = { json = {
+      encode = function(value) return value end,
+      decode = function(value)
+        return { version = 1, entries = { topic = { slug = "topic", repo = (value.entries.topic.repo:gsub("\233", "\239\191\189")) } } }
+      end,
+    } }
+    io.open = function() opened = true return nil, "unexpected write" end
+    local cfg = { registry_path = "/fixture/registry.json" }
+    local saved, why = registry.save(cfg, { version = 1, entries = { topic = { slug = "topic", repo = "/src/caf\233" } } })
+    assert(not saved and why:find("not valid UTF-8", 1, true) and not opened)
+  end)
+  io.open, os.rename = open, rename
+  assert(ok, err)
+end)
+
+test("a hook helper that cannot be found is a definite, retryable failure", function()
+  local cfg = config.resolve({ database_hooks = { [hook_entry.repo] = {
+    setup = { "/missing/helper" }, teardown = { "/missing/helper" },
+  } } })
+  local found = { ok = false, code = 127, stdout = "", stderr = "" }
+  rex = { exec = function(argv, opts)
+    if argv[1] == "sh" then
+      assert(argv[2] == "-c" and argv[5] == "/missing/helper" and opts.cwd == hook_entry.repo)
+      return found
+    end
+    return nil, "fork/exec /missing/helper: no such file or directory"
+  end }
+  assert(database.unavailable(cfg, hook_entry.repo) == "database setup hook executable was not found")
+  assert(database.unavailable(cfg, hook_entry.repo, "teardown") == "database teardown hook executable was not found")
+  local value, err, exited = database.teardown(cfg, hook_entry, "owner", "receipt")
+  assert(value == nil and err == "database teardown hook could not run" and exited == true)
+  -- A helper that exists but could not be started stays uncertain.
+  found = { ok = true, code = 0, stdout = "", stderr = "" }
+  assert(database.unavailable(cfg, hook_entry.repo) == nil)
+  value, err, exited = database.teardown(cfg, hook_entry, "owner", "receipt")
+  assert(value == nil and err == "database teardown hook could not run" and not exited)
+  assert(database.unavailable(config.resolve({}), hook_entry.repo) == nil)
+end)
+
+test("a database_hooks key spelled differently from the repository stops worktree_new", function()
+  lifecycle(function(f)
+    f.cfg.database_hooks = { ["/linked repo"] = f.cfg.database_hooks[f.repo] }
+    expect_error("another spelling of this repository; use " .. f.repo, f.create)
+    assert(next(f.data().entries) == nil and #f.events == 0)
+  end)
+end)
+
+test("teardown closes the worktree's forwards in every session, not only the recorded one", function()
+  lifecycle(function(f)
+    f.create()
+    local saved_exec, closed = rex.exec, {}
+    rex.call = function(method)
+      if method == "session.list" then
+        return { sessions = { { session_id = "session" }, { session_id = "elsewhere" } } }
+      end
+      return {}
+    end
+    rex.session.view = function(spec) return { session_id = spec.session_id, windows = {} } end
+    rex.exec = function(argv, opts)
+      if argv[1] == "/rex" and argv[3] == "ls" then
+        -- Opened while the window lived in "elsewhere"; the entry now records "session".
+        local rows = argv[6] == "elsewhere" and { { block_id = "left-behind", connect = "127.0.0.1:20000" } } or {}
+        return { ok = true, stdout = rex.json.encode({ forwards = rows }) }
+      end
+      if argv[1] == "/rex" and argv[3] == "close" then
+        closed[#closed + 1] = argv[5] .. ":" .. table.concat(argv, ",", 6)
+        return { ok = true }
+      end
+      return saved_exec(argv, opts)
+    end
+    local removed = f.remove()
+    assert(#closed == 1 and closed[1] == "elsewhere:left-behind", "closed: " .. table.concat(closed, " "))
+    assert(removed.forwards_closed[1] == "left-behind" and not f.entry())
+  end)
+end)
+
+test("worktree_preview opens a new forward instead of reusing one whose client is away", function()
+  lifecycle(function(f)
+    f.create()
+    local saved_exec, started = rex.exec, 0
+    rex.block = { call = function() return { status = "ok", ports = { { port = 20000 } } } end }
+    -- What `rex forward ls --json` reports after the detached `rex forward open` died.
+    local rows = { { block_id = "dead", connect = "127.0.0.1:20000", listen = "127.0.0.1:41000", state = "away" } }
+    rex.exec = setmetatable({
+      start = function(argv)
+        assert(argv[2] == "forward" and argv[3] == "open")
+        started = started + 1
+        rows[2] = { block_id = "fresh", connect = "127.0.0.1:20000", listen = "127.0.0.1:41001", state = "active" }
+        return { wait = function() return nil, "timeout" end }
+      end,
+    }, {
+      __call = function(_, argv)
+        if argv[1] == "test" then return { ok = false, code = 1 } end
+        if argv[2] == "forward" and argv[3] == "ls" then
+          return { ok = true, stdout = rex.json.encode({ forwards = rows }) }
+        end
+        return saved_exec(argv)
+      end,
+    })
+    local res = actions.preview(f.cfg).run({}, { slug = "topic", open = false })
+    rex.exec = saved_exec
+    assert(started == 1 and res.url == "http://127.0.0.1:41001", "started " .. started .. ", url " .. tostring(res.url))
   end)
 end)
 

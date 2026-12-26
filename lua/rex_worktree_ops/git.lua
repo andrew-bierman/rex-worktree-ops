@@ -18,6 +18,12 @@ local function git(cfg, dir, argv, timeout)
   return r
 end
 
+-- Quotes a path for a command a message tells the user to run: one with a
+-- space or a quote would otherwise not paste into a shell.
+function M.sq(value)
+  return "'" .. value:gsub("'", "'\\''") .. "'"
+end
+
 -- Checkout and removal scale with the size of the tree, and killing either
 -- halfway leaves a state only a person can sort out.
 local function tree_timeout(cfg) return math.max(cfg.git_timeout, 20) end
@@ -61,8 +67,17 @@ function M.registration_marker(cfg, repo, path)
   local r = git(cfg, path, { "rev-parse", "--path-format=absolute",
     "--git-dir", "--git-common-dir", "--show-toplevel" })
   if not r.ok then return nil, r.stderr end
-  local admin, common, top = r.stdout:match("^([^\n]+)\n([^\n]+)\n(.+)$")
-  if not admin or not common or top ~= path or common:gsub("/%.git/?$", "") ~= repo then
+  -- rev-parse has no -z and a path may hold a newline, so match the two
+  -- known values from the end instead of splitting the output into lines.
+  local admin, common
+  for _, candidate in ipairs({ repo .. "/.git", repo }) do
+    local tail = "\n" .. candidate .. "\n" .. path
+    if #r.stdout > #tail and r.stdout:sub(-#tail) == tail then
+      admin, common = r.stdout:sub(1, -#tail - 1), candidate
+      break
+    end
+  end
+  if not admin then
     return nil, "worktree does not belong to the saved repository and path"
   end
   local worktrees = common .. "/worktrees/"
@@ -132,8 +147,11 @@ function M.base_ref(cfg, repo)
     and git(cfg, repo, { "rev-parse", "--verify", "--quiet", "refs/remotes/" .. r.stdout }).ok then
     return r.stdout
   end
+  -- Spelled in full: a tag of the same name makes the short one ambiguous,
+  -- and `git worktree add` then refuses it as a start point.
   for _, b in ipairs({ "main", "master" }) do
-    if git(cfg, repo, { "rev-parse", "--verify", "--quiet", "refs/heads/" .. b }).ok then return b end
+    local ref = "refs/heads/" .. b
+    if git(cfg, repo, { "rev-parse", "--verify", "--quiet", ref }).ok then return ref end
   end
   return nil
 end
@@ -185,9 +203,13 @@ end
 -- Branch names checked out in any worktree of the repo.
 local function checked_out(cfg, repo)
   local set = {}
-  local r = git(cfg, repo, { "worktree", "list", "--porcelain" })
+  -- -z: without it a worktree path holding a newline can read as a branch line.
+  local r = git(cfg, repo, { "worktree", "list", "--porcelain", "-z" })
   if not r.ok then return set end
-  for b in r.stdout:gmatch("branch refs/heads/([^\n]+)") do set[b] = true end
+  for field in r.stdout:gmatch("([^%z]*)%z") do
+    local b = field:match("^branch refs/heads/(.+)$")
+    if b then set[b] = true end
+  end
   return set
 end
 
@@ -200,7 +222,7 @@ function M.fetch_pr(cfg, repo, n)
   if checked_out(cfg, repo)[branch] then
     return branch, { ok = false, code = -1, stdout = "", stderr = branch
       .. " is checked out in another worktree. Tear that worktree down (worktree_teardown),"
-      .. " or `git -C " .. repo .. " worktree list` to find it, then retry." }
+      .. " or `git -C " .. M.sq(repo) .. " worktree list` to find it, then retry." }
   end
   -- A network fetch needs the same headroom as a checkout: the default 8s per
   -- call kills an ordinary PR fetch of a large repository.
@@ -281,7 +303,8 @@ end
 -- `git status --porcelain` omits them and `git worktree remove` deletes them
 -- without --force, so teardown must list them. Returns list (maybe empty) or nil, err.
 function M.ignored(cfg, path)
-  local r = git(cfg, path, { "ls-files", "--others", "--ignored", "--exclude-standard", "--directory" })
+  local r = git(cfg, path, { "ls-files", "--others", "--ignored", "--exclude-standard", "--directory",
+    "--no-empty-directory" })
   if not r.ok then return nil, r.stderr end
   -- A directory holding only ignored files is listed along with its files.
   local list, dirs = {}, {}

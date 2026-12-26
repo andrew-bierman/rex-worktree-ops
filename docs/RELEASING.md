@@ -32,7 +32,7 @@ check_plugin_checkout() {
   top_level=$(git -C "$plugin" rev-parse --show-toplevel) || return 1
   origin=$(git -C "$plugin" remote get-url origin) || return 1
   status=$(git -C "$plugin" status --porcelain --untracked-files=normal) || return 1
-  if [[ "$top_level" != "$plugin_dir" || "$origin" != "$upstream" || -n "$status" ]]; then
+  if [[ "$top_level" != "$plugin_dir" || "${origin%.git}" != "${upstream%.git}" || -n "$status" ]]; then
     echo "Expected a clean Worktree Ops checkout at the configured plugin path" >&2
     return 1
   fi

@@ -381,6 +381,63 @@ H.scenario("pull requests", function(d)
     ok and gitc(made.path, "rev-parse HEAD") == gitc(contributor, "rev-parse HEAD") and made.path ~= nil, made)
 end)
 
+H.scenario("empty ignored directories", function(d)
+  local repo = H.repo(d .. "/repo")
+  sh("printf 'build/\\n' > " .. q(repo .. "/.gitignore"))
+  gitc(repo, "add .gitignore")
+  gitc(repo, "commit -qm ignore")
+  local cfg = H.cfg(d)
+  local ok, made = act("new", cfg, { repo = repo, branch = "e", focus = false })
+  assert(ok, made)
+  sh("mkdir -p " .. q(made.path .. "/build/cache/deep"))
+  local okt, err = act("teardown", cfg, { slug = "e", yes = true })
+  check("an ignored directory tree that holds no file does not block teardown", okt, err)
+  ok, made = act("new", cfg, { repo = repo, branch = "e2", focus = false })
+  assert(ok, made)
+  sh("mkdir -p " .. q(made.path .. "/build/cache") .. " && echo 1 > " .. q(made.path .. "/build/cache/obj"))
+  okt, err = act("teardown", cfg, { slug = "e2", yes = true })
+  check("one file deep inside an ignored directory still refuses teardown",
+    not okt and has(err, "has 1 gitignored path(s)") and H.exists(made.path .. "/build/cache/obj"), err)
+end)
+
+H.scenario("a tag named like the default branch", function(d)
+  local repo = H.repo(d .. "/repo")
+  gitc(repo, "tag main HEAD~1")
+  local cfg = H.cfg(d)
+  local ok, made = act("new", cfg, { repo = repo, branch = "t", focus = false })
+  check("a new branch starts at the main branch, not at the tag called main",
+    ok and gitc(made.path, "rev-parse HEAD") == gitc(repo, "rev-parse refs/heads/main"), made)
+  if not ok then return end
+  gitc(made.path, "commit -q --allow-empty -m local")
+  local okt, err = act("teardown", cfg, { slug = "t", yes = true })
+  check("its local commit is still measured against the branch", not okt and has(err, "unpushed work"), err)
+  gitc(made.path, "reset -q --hard refs/heads/main")
+  okt, err = act("teardown", cfg, { slug = "t", yes = true })
+  check("and the untouched worktree can be torn down", okt, err)
+end)
+
+H.scenario("paths with a newline", function(d)
+  local repo = cloned(d)
+  gitc(repo, "push -q origin HEAD:refs/pull/7/head")
+  local odd = d .. "/odd\nbranch refs/heads/pr-7"
+  gitc(repo, "worktree add -q --detach " .. q(odd) .. " main")
+  local cfg = H.cfg(d)
+  local ok, made = act("new", cfg, { repo = repo, pr = 7, focus = false })
+  check("a worktree path that reads like a branch line does not block pr=7", ok and made.branch == "pr-7", made)
+
+  local nl = H.repo(d .. "/line\nbreak")
+  local setup = d .. "/setup.sh"
+  H.spit(setup, "#!/bin/sh\necho '{\"status\":\"unowned\"}'\n")
+  sh("chmod +x " .. q(setup))
+  local mcfg = H.cfg(d .. "/m", { database_hooks = { [nl] = { setup = { setup } } } })
+  ok, made = act("new", mcfg, { repo = nl, branch = "managed", focus = false })
+  check("a managed repository whose path holds a newline is created and left ready",
+    ok and H.entries(mcfg).managed.status == "ready" and H.entries(mcfg).managed.operation_token == nil,
+    ok and H.json.encode(H.entries(mcfg)) or made)
+  local okt, err = act("teardown", mcfg, { slug = "managed", yes = true })
+  check("and torn down again", okt and count(H.entries(mcfg)) == 0, err)
+end)
+
 H.scenario("configuration paths", function(d)
   local function resolve(opts)
     local ok, cfg = pcall(H.config.resolve, opts)
