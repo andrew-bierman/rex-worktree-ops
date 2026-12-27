@@ -1460,5 +1460,47 @@ test("a corrupt pending-reopen file is reported, not raised, even when the decod
   assert(pending == nil and type(err) == "string" and err:find("invalid JSON", 1, true), tostring(err))
 end)
 
+test("a lock holder that cannot write its owner marker removes the lock directory it made", function()
+  local env_tmp = os.getenv("TMPDIR")
+  local dir = (env_tmp and env_tmp ~= "") and env_tmp or (os.getenv("HOME") .. "/.cache")
+  local base = dir .. "/rwo-lock-test-" .. tostring(os.time()) .. "-" .. tostring(math.random(1e6))
+  local function quote(value) return "'" .. value:gsub("'", "'\\''") .. "'" end
+  local function exec_code(cmd)
+    local a, _, c = os.execute(cmd)
+    if type(a) == "number" then
+      return a == 0 and 0 or (a % 256 == 0 and a / 256 or a)
+    end
+    if a == true then return 0 end
+    return type(c) == "number" and c or 1
+  end
+  assert(exec_code("mkdir -p " .. quote(base)) == 0)
+  local saved_rex = rex
+  rex = {
+    exec = setmetatable({
+      -- Runs the real holder with file writes refused (EFBIG), like a full disk.
+      start = function(argv)
+        local words = {}
+        for i = 2, #argv do words[#words + 1] = quote(argv[i]) end
+        local code = exec_code("(trap '' XFSZ; ulimit -f 0; sh " .. table.concat(words, " ") .. ") 2>/dev/null")
+        return { wait = function() return { code = code } end, kill = function() end }
+      end,
+    }, { __call = function(_, argv)
+      local words = {}
+      for _, word in ipairs(argv) do words[#words + 1] = quote(word) end
+      local ok = exec_code(table.concat(words, " ") .. " >/dev/null 2>&1") == 0
+      return { ok = ok, stderr = "" }
+    end }),
+    json = { decode = function() return {} end },
+  }
+  local cfg = config.resolve({ data_dir = base })
+  local ok, err = pcall(registry.with_lock, cfg, function() error("must not run") end)
+  rex = saved_rex
+  local left = io.open(cfg.registry_path .. ".lock/owner", "rb") or io.open(cfg.registry_path .. ".lock", "rb")
+  if left then left:close() end
+  exec_code("rm -rf -- " .. quote(base))
+  assert(not ok and tostring(err):find("cannot acquire registry lock", 1, true), tostring(err))
+  assert(not left, "a failed holder left the lock directory behind, blocking every later action")
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)
