@@ -1460,5 +1460,37 @@ test("a corrupt pending-reopen file is reported, not raised, even when the decod
   assert(pending == nil and type(err) == "string" and err:find("invalid JSON", 1, true), tostring(err))
 end)
 
+test("a lock holder that cannot write its owner marker removes the lock directory it made", function()
+  local dir = os.getenv("TMPDIR") or (os.getenv("HOME") .. "/.cache")
+  local base = dir .. "/rwo-lock-test-" .. tostring(os.time()) .. "-" .. tostring(math.random(1e6))
+  assert(os.execute("mkdir -p '" .. base .. "'") == 0)
+  local function quote(value) return "'" .. value:gsub("'", "'\\''") .. "'" end
+  rex = {
+    exec = setmetatable({
+      -- Runs the real holder with file writes refused (EFBIG), like a full disk.
+      start = function(argv)
+        local words = {}
+        for i = 2, #argv do words[#words + 1] = quote(argv[i]) end
+        local status = os.execute("(trap '' XFSZ; ulimit -f 0; sh " .. table.concat(words, " ") .. ") 2>/dev/null")
+        local code = status == 0 and 0 or (status % 256 == 0 and status / 256 or status)
+        return { wait = function() return { code = code } end, kill = function() end }
+      end,
+    }, { __call = function(_, argv)
+      local words = {}
+      for _, word in ipairs(argv) do words[#words + 1] = quote(word) end
+      local ok = os.execute(table.concat(words, " ") .. " >/dev/null 2>&1") == 0
+      return { ok = ok, stderr = "" }
+    end }),
+    json = { decode = function() return {} end },
+  }
+  local cfg = config.resolve({ data_dir = base })
+  local ok, err = pcall(registry.with_lock, cfg, function() error("must not run") end)
+  local left = io.open(cfg.registry_path .. ".lock/owner", "rb") or io.open(cfg.registry_path .. ".lock", "rb")
+  if left then left:close() end
+  os.execute("rm -rf -- '" .. base .. "'")
+  assert(not ok and tostring(err):find("cannot acquire registry lock", 1, true), tostring(err))
+  assert(not left, "a failed holder left the lock directory behind, blocking every later action")
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

@@ -45,7 +45,12 @@ flock -n 9 || exit 1
 if ! mkdir "$1" 2>/dev/null; then
   [ -d "$1" ] && [ -f "$1/owner" ] || exit 1
 fi
-printf %s "$2" > "$1/owner" || exit 3
+if ! printf %s "$2" > "$1/owner"; then
+  # An unmarked directory is honoured for good: do not leave one behind.
+  rm -f "$1/owner"
+  rmdir "$1" 2>/dev/null
+  exit 3
+fi
 exec sleep 3600
 ]]
 
