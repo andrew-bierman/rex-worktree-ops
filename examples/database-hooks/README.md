@@ -24,11 +24,11 @@ For the same reason, finish or tear down existing worktrees before you change th
 
 ## Configure
 
-Add the hooks to `setup{}` (or `opts` with Amber). The key is the absolute path of the main repository, and the helper path must be absolute too: no shell expands `~` or `$HOME` here.
+Add the hooks to `setup{}` (or `opts` with Amber). The key is the absolute path of the main repository. Give the helper as an absolute path too: no shell expands `~` or `$HOME` here, and the Rex server's `PATH` can differ from your shell's.
 
 `env` passes the name on to your app in the three panes. It applies to every repository the plugin manages, not only the one with hooks.
 
-Give both hooks the same connection options. Options in the command are saved and compared, so teardown cannot quietly look at another server. Variables such as `PGHOST` are not: hooks inherit them from the Rex server, whose environment can differ from your shell's. Never put a password in the command, because the registry stores it.
+Give both hooks the same connection options. The teardown command is saved with each worktree and compared, so teardown cannot quietly look at another server. Variables such as `PGHOST` are not: hooks inherit them from the Rex server, whose environment can differ from your shell's. Never put a password in the command, because the registry stores it.
 
 ### Postgres
 
