@@ -1,0 +1,75 @@
+# Runs the reference database_hooks helpers in examples/ against real servers.
+# Separate from ci.yml on purpose: version.yml waits for ci.yml, and nothing here ships.
+name: Database hooks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "examples/**"
+      - test/database-hook-examples.sh
+      - .github/workflows/database-hooks.yml
+  pull_request:
+    paths:
+      - "examples/**"
+      - test/database-hook-examples.sh
+      - .github/workflows/database-hooks.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backends:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Disposable servers without passwords. They hold only what the test creates.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        # Over TCP: the server that initialises the data directory has no network.
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install the database clients and jq
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client mysql-client sqlite3 jq
+      - name: Shell syntax check
+        run: |
+          bash -n examples/database-hooks/worktree-db-postgres
+          bash -n examples/database-hooks/worktree-db-mysql
+          bash -n examples/database-hooks/worktree-db-sqlite
+          bash -n test/database-hook-examples.sh
+      - name: Run the helpers against real backends
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: postgres
+          MYSQL_HOST: 127.0.0.1
+          MYSQL_TCP_PORT: "3306"
+          MYSQL_USER: root
+          REQUIRE_BACKENDS: postgres mysql sqlite
+        run: bash test/database-hook-examples.sh
