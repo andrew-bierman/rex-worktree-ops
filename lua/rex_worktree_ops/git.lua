@@ -47,9 +47,15 @@ end
 -- somewhere else: a submodule (<super>/.git/modules/<name>) or a clone made
 -- with --separate-git-dir. A sibling "<repo>-worktrees" would then sit inside
 -- or beside the git directory, not beside the checkout.
+-- --is-inside-git-dir cannot tell: it is false at the git directory root
+-- itself (only true below it), so a submodule's common dir reads as "outside".
+-- Compare the resolved git dir with the conventional <repo>/.git instead.
 function M.detached_git_dir(cfg, repo)
-  local r = git(cfg, repo, { "rev-parse", "--is-bare-repository", "--is-inside-git-dir" })
-  return r.ok and r.stdout == "false\ntrue"
+  local r = git(cfg, repo, { "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir" })
+  if not r.ok then return false end
+  local git_dir, common = r.stdout:match("^(.-)\n(.*)$")
+  if not git_dir or common == "" then return false end
+  return git_dir ~= common or git_dir ~= repo .. "/.git"
 end
 
 -- Another ref that `name` already means: a tag, or a remote-tracking branch

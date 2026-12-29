@@ -105,6 +105,35 @@ end)
 
 local git = require("rex_worktree_ops.git")
 local actions = require("rex_worktree_ops.actions")
+test("detached_git_dir distinguishes normal, submodule and separate-git-dir repos", function()
+  local cfg = config.resolve({})
+  local previous = rex
+  local function stub(git_dir, common, ok)
+    rex = { exec = function(argv)
+      assert(argv[1] == "git" and argv[2] == "-C" and argv[4] == "rev-parse"
+        and argv[5] == "--path-format=absolute" and argv[6] == "--git-dir" and argv[7] == "--git-common-dir", "unexpected argv")
+      if ok == false then return { ok = false, code = 128, stderr = "not a repo" } end
+      return { ok = true, stdout = git_dir .. "\n" .. common .. "\n" }
+    end }
+  end
+  -- Normal checkout: git dir is the conventional <repo>/.git.
+  stub("/repo/.git", "/repo/.git")
+  assert(git.detached_git_dir(cfg, "/repo") == false, "normal repo must not be detached")
+  -- Submodule: git dir is <super>/.git/modules/<name>, not <repo>/.git.
+  stub("/super/.git/modules/vendor/lib", "/super/.git/modules/vendor/lib")
+  assert(git.detached_git_dir(cfg, "/super/.git/modules/vendor/lib") == true, "submodule must be detached")
+  -- --separate-git-dir: git dir is the separate directory itself.
+  stub("/sep.git", "/sep.git")
+  assert(git.detached_git_dir(cfg, "/sep.git") == true, "separate-git-dir must be detached")
+  -- Linked worktree: git dir differs from the common dir.
+  stub("/repo/.git/worktrees/wt", "/repo/.git")
+  assert(git.detached_git_dir(cfg, "/repo") == true, "linked worktree must be detached")
+  -- A failed rev-parse is not evidence of a detached git dir.
+  stub("", "", false)
+  assert(git.detached_git_dir(cfg, "/repo") == false, "failed rev-parse must not be detached")
+  rex = previous
+end)
+
 test("registered checkout requires a linked root, matching repo and branch", function()
   local entry = { path = "/fixture/feature worktree", repo = "/fixture/repo", branch = "feature" }
   local prefix, branch, common = "", "feature", "/fixture/repo/.git"
@@ -745,8 +774,13 @@ local function lifecycle(run)
       if cmd == "rev-parse" and sub == "--path-format=absolute" then
         local common = (f.repo_changed and dir ~= "/linked repo") and "/different" or repo
         if argv[6] == "--git-dir" then
-          assert(dir == path)
-          return success(admin .. "\n" .. common .. "/.git\n" .. path .. "\n")
+          if argv[8] == "--show-toplevel" then
+            assert(dir == path)
+            return success(admin .. "\n" .. common .. "/.git\n" .. path .. "\n")
+          end
+          -- detached_git_dir: a normal repo keeps its git dir at <repo>/.git.
+          assert(dir == repo)
+          return success(common .. "/.git\n" .. common .. "/.git\n")
         end
         assert(dir == repo or dir == path or dir == "/linked repo")
         return success(common .. "/.git\n")

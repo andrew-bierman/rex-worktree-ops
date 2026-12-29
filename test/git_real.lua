@@ -369,6 +369,19 @@ H.scenario("submodules", function(d, world)
   check("the documented manual removal lets teardown release it", okt and count(H.entries(scfg)) == 0, terr)
 end)
 
+H.scenario("separate-git-dir", function(d)
+  local src = H.repo(d .. "/src")
+  sh("git clone -q --separate-git-dir=" .. q(d .. "/sep.git") .. " " .. q(src) .. " " .. q(d .. "/sepclone"))
+  local ok, err = act("new", H.cfg(d .. "/s", { worktree_root = false }),
+    { repo = d .. "/sepclone", branch = "sep-one", focus = false })
+  check("a --separate-git-dir clone with the default worktree_root is refused",
+    not ok and has(err, "absolute worktree_root"), err)
+  local made
+  ok, made = act("new", H.cfg(d .. "/t"), { repo = d .. "/sepclone", branch = "sep-one", focus = false })
+  check("a --separate-git-dir clone works with an absolute worktree_root",
+    ok and made.path == d .. "/t/managed/sep-one" and H.exists(made.path .. "/file.txt"), made)
+end)
+
 H.scenario("pull requests", function(d)
   local repo, origin = cloned(d)
   local contributor = d .. "/contributor"
