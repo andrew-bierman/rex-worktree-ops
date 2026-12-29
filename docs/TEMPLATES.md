@@ -57,7 +57,11 @@ Each `commands` entry is an argument list and does not go through a shell, so `$
 dev = { "sh", "-c", 'exec npm run dev -- --port "$PORT"' }
 ```
 
-Inside a `sh -c` string, use the variables `"$WORKTREE_BRANCH"` and `"$WORKTREE_PATH"`, not `{branch}` and `{path}`. The placeholder text becomes part of the script, and a branch name can contain characters the shell would run.
+Inside a `sh -c` string, use the variables `"$WORKTREE_BRANCH"` and `"$WORKTREE_PATH"`, not `{branch}` and `{path}`. The placeholder text becomes part of the script, and a branch name can contain characters the shell would run. The same goes for `{repo}`, which has no variable: pass it as an argument of its own and read it as `"$1"`.
+
+```lua
+dev = { "sh", "-c", 'exec "$1/bin/dev" --port "$PORT"', "sh", "{repo}" }
+```
 
 ## What stays as written
 
