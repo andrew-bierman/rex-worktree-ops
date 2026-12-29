@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# SQLite database_hooks helper for rex-worktree-ops. Needs only coreutils.
+# Copy it to a stable path before configuring it; see README.md in this directory.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: worktree-db-sqlite setup|teardown [options]
+
+  --dir DIR        absolute directory outside the worktree for the database files
+                   (default: $XDG_DATA_HOME/rex-worktree-ops/sqlite)
+  --template FILE  database file that setup copies (default: an empty database)
+  --log FILE       append diagnostics to FILE (default: WORKTREE_DB_LOG)
+
+The database is DIR/$DB_NAME.sqlite3. DIR/$DB_NAME.sqlite3.owner marks ownership.
+USAGE
+}
+
+die() {
+  printf 'worktree-db-sqlite: %s\n' "$*" >&2
+  exit 1
+}
+
+phase=${1:-}
+case $phase in
+  setup|teardown) shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+dir=
+template=
+log=${WORKTREE_DB_LOG:-}
+while (( $# > 0 )); do
+  case $1 in
+    --dir|--template|--log) [[ -n ${2:-} ]] || die "$1 needs a value" ;;
+    *) die "unknown option $1" ;;
+  esac
+  case $1 in
+    --dir) dir=$2 ;;
+    --template) template=$2 ;;
+    --log) log=$2 ;;
+  esac
+  shift 2
+done
+
+# The plugin redacts hook output from its errors, so a file is the only trace.
+if [[ -n $log ]]; then
+  if touch -- "$log"; then exec 2>>"$log"; fi
+  printf '%s worktree-db-sqlite %s %q\n' "$(date -u +%FT%TZ)" "$phase" "${DB_NAME:-}" >&2
+fi
+
+# Refuse anything the plugin could not have allocated before touching a file.
+valid() {
+  local LC_ALL=C
+  [[ $1 =~ $2 ]]
+}
+db=${DB_NAME:-}
+owner=${WORKTREE_DB_OWNER:-}
+valid "$db" '^wt_[a-z0-9_]{1,60}$' || die "refusing DB_NAME: expected wt_ and up to 60 of a-z, 0-9 and _"
+valid "$owner" '^[A-Za-z0-9_-]{1,128}$' || die "refusing WORKTREE_DB_OWNER: unexpected characters or length"
+
+if [[ -z $dir ]]; then
+  # XDG: an empty or relative XDG_DATA_HOME is invalid and counts as unset.
+  data_home=${XDG_DATA_HOME:-}
+  [[ $data_home == /* ]] || data_home=${HOME:-}/.local/share
+  dir=$data_home/rex-worktree-ops/sqlite
+fi
+while [[ $dir == */ && $dir != / ]]; do dir=${dir%/}; done
+[[ $dir == /* ]] || die "--dir must be an absolute path"
+# The path goes into the JSON receipt as it is.
+case $dir in
+  *[\"\\]*|*[[:cntrl:]]*) die "--dir must not contain quotes, backslashes or control characters" ;;
+esac
+worktree=${WORKTREE_PATH:-}
+[[ $worktree == /* ]] || die "WORKTREE_PATH must be an absolute path"
+case $dir/ in
+  "${worktree%/}"/*) die "--dir must be outside the worktree" ;;
+esac
+
+file=$dir/$db.sqlite3
+sidecar=$file.owner
+# The path is part of the receipt, so that a changed XDG_DATA_HOME makes teardown
+# refuse instead of finding nothing and forgetting the real file.
+receipt="sqlite:$owner:$file"
+
+present() { [[ -e $1 || -L $1 ]]; }
+
+if [[ $phase == setup ]]; then
+  if [[ -n $template ]]; then
+    [[ -f $template && -r $template ]] || die "the template is not a readable file"
+    # A copy of the main file alone would miss these changes or be corrupt.
+    if [[ -s $template-wal || -s $template-journal ]]; then
+      die "the template has uncheckpointed changes; close it or checkpoint it first"
+    fi
+  fi
+  mkdir -p -- "$dir"
+  # SQLite would replay a leftover journal into a new file of the same name.
+  if present "$file" || present "$file-wal" || present "$file-journal"; then
+    printf '{"status":"unowned"}\n'
+    exit 0
+  fi
+  # noclobber creates the marker and the database exclusively, or fails.
+  if ! (set -o noclobber; printf '%s\n' "$owner" > "$sidecar"); then
+    if present "$sidecar"; then
+      printf 'worktree-db-sqlite: %s belongs to another registration\n' "$sidecar" >&2
+      printf '{"status":"unowned"}\n'
+      exit 0
+    fi
+    die "could not create $sidecar"
+  fi
+  # Opening is separate from copying: only a file opened here may be removed.
+  if ! { set -o noclobber; exec 3> "$file"; }; then
+    rm -f -- "$sidecar"
+    die "could not create $file"
+  fi
+  if [[ -n $template ]] && ! cat -- "$template" >&3; then
+    rm -f -- "$file" "$sidecar"
+    die "could not copy the template, so $file was removed again"
+  fi
+  exec 3>&-
+  printf '{"status":"created","receipt":"%s"}\n' "$receipt"
+  exit 0
+fi
+
+if [[ ${WORKTREE_DB_RECEIPT:-} != "$receipt" ]]; then
+  die "the receipt does not match $file and this registration; keeping the database"
+fi
+if ! present "$sidecar"; then
+  if present "$file"; then die "$file has no ownership marker; keeping it"; fi
+  exit 0
+fi
+found=$(cat -- "$sidecar") || die "could not read $sidecar; keeping the database"
+[[ $found == "$owner" ]] || die "$file is not marked for this registration; keeping it"
+# The marker goes last, so that an interrupted teardown can be retried.
+rm -f -- "$file" "$file-wal" "$file-shm" "$file-journal"
+rm -f -- "$sidecar"

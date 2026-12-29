@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# MySQL database_hooks helper for rex-worktree-ops. Needs the mysql client.
+# Copy it to a stable path before configuring it; see README.md in this directory.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: worktree-db-mysql setup|teardown [options]
+
+  --defaults-file FILE  read only this option file, for example for a password
+  --host HOST           server host; use 127.0.0.1, not localhost, to reach a TCP port
+  --port PORT           server port
+  --socket PATH         Unix socket
+  --user USER           account that creates and drops databases
+  --log FILE            append diagnostics to FILE (default: WORKTREE_DB_LOG)
+
+Unset options come from the usual option files such as ~/.my.cnf.
+USAGE
+}
+
+die() {
+  printf 'worktree-db-mysql: %s\n' "$*" >&2
+  exit 1
+}
+
+phase=${1:-}
+case $phase in
+  setup|teardown) shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+defaults=()
+connection=()
+log=${WORKTREE_DB_LOG:-}
+while (( $# > 0 )); do
+  case $1 in
+    --defaults-file|--host|--port|--socket|--user|--log)
+      [[ -n ${2:-} ]] || die "$1 needs a value" ;;
+    *) die "unknown option $1" ;;
+  esac
+  case $1 in
+    --defaults-file) defaults=("--defaults-file=$2") ;;
+    --log) log=$2 ;;
+    *) connection+=("$1=$2") ;;
+  esac
+  shift 2
+done
+
+# The plugin redacts hook output from its errors, so a file is the only trace.
+if [[ -n $log ]]; then
+  if touch -- "$log"; then exec 2>>"$log"; fi
+  printf '%s worktree-db-mysql %s %q\n' "$(date -u +%FT%TZ)" "$phase" "${DB_NAME:-}" >&2
+fi
+
+# Refuse anything the plugin could not have allocated before calling a client.
+# These character sets are also what makes the quoting in the SQL below safe.
+valid() {
+  local LC_ALL=C
+  [[ $1 =~ $2 ]]
+}
+db=${DB_NAME:-}
+owner=${WORKTREE_DB_OWNER:-}
+valid "$db" '^wt_[a-z0-9_]{1,60}$' || die "refusing DB_NAME: expected wt_ and up to 60 of a-z, 0-9 and _"
+valid "$owner" '^[A-Za-z0-9_-]{1,128}$' || die "refusing WORKTREE_DB_OWNER: unexpected characters or length"
+receipt="mysql:$db:$owner"
+marker='_rex_worktree_ops'
+if [[ $phase == teardown && ${WORKTREE_DB_RECEIPT:-} != "$receipt" ]]; then
+  die "the receipt does not match $db and this registration; keeping the database"
+fi
+command -v mysql >/dev/null || die "mysql was not found"
+
+# Runs the statements on stdin and stops at the first error. --defaults-file has
+# to come first. An unreachable server must fail well before git_timeout does.
+run_mysql() {
+  mysql ${defaults[@]+"${defaults[@]}"} --connect-timeout=3 --batch --skip-column-names \
+    --skip-force --no-auto-rehash ${connection[@]+"${connection[@]}"}
+}
+
+present=$(run_mysql <<SQL
+SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$db';
+SQL
+) || die "could not look up $db; nothing was changed"
+case $present in
+  0|1) ;;
+  *) die "unexpected mysql output while looking up $db" ;;
+esac
+
+if [[ $phase == setup ]]; then
+  if [[ $present == 1 ]]; then
+    printf '{"status":"unowned"}\n'
+    exit 0
+  fi
+  # No IF NOT EXISTS: losing a race for the name must be an error, not a claim.
+  run_mysql >&2 <<SQL || die "could not create $db"
+CREATE DATABASE \`$db\`;
+SQL
+  if ! run_mysql >&2 <<SQL
+CREATE TABLE \`$db\`.\`$marker\` (owner VARCHAR(128) NOT NULL PRIMARY KEY);
+INSERT INTO \`$db\`.\`$marker\` (owner) VALUES ('$owner');
+SQL
+  then
+    run_mysql >&2 <<SQL || die "could not mark $db or drop it again; drop it by hand"
+DROP DATABASE \`$db\`;
+SQL
+    die "could not mark $db, so it was dropped again"
+  fi
+  printf '{"status":"created","receipt":"%s"}\n' "$receipt"
+  exit 0
+fi
+
+[[ $present == 1 ]] || exit 0
+found=$(run_mysql <<SQL
+SELECT owner FROM \`$db\`.\`$marker\`;
+SQL
+) || die "could not read the ownership marker in $db; keeping the database"
+[[ $found == "$owner" ]] || die "$db is not marked for this registration; keeping it"
+
+# The dev pane is still open at this point. Idle connections do not block a drop,
+# but an open transaction does, by default for a year. Give up early instead.
+run_mysql >&2 <<SQL || die "could not drop $db; end any open transaction in it and retry"
+SET SESSION lock_wait_timeout = 3;
+DROP DATABASE \`$db\`;
+SQL

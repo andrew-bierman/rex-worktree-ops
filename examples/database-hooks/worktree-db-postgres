@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Postgres database_hooks helper for rex-worktree-ops. Needs psql 11 or newer.
+# Copy it to a stable path before configuring it; see README.md in this directory.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: worktree-db-postgres setup|teardown [options]
+
+  --host HOST            server host or socket directory (default: PGHOST)
+  --port PORT            server port (default: PGPORT)
+  --user USER            role that creates and drops databases (default: PGUSER)
+  --maintenance-db NAME  existing database to connect to (default: postgres)
+  --template NAME        database that setup clones (default: template1)
+  --no-force             drop without disconnecting clients (needed before Postgres 13)
+  --log FILE             append diagnostics to FILE (default: WORKTREE_DB_LOG)
+
+Passwords come from ~/.pgpass or PGPASSWORD. The helper never prompts.
+USAGE
+}
+
+die() {
+  printf 'worktree-db-postgres: %s\n' "$*" >&2
+  exit 1
+}
+
+phase=${1:-}
+case $phase in
+  setup|teardown) shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+connection=()
+maintenance=postgres
+template=template1
+drop_options='WITH (FORCE)'
+log=${WORKTREE_DB_LOG:-}
+while (( $# > 0 )); do
+  case $1 in
+    --no-force) drop_options=; shift; continue ;;
+    --host|--port|--user|--maintenance-db|--template|--log)
+      [[ -n ${2:-} ]] || die "$1 needs a value" ;;
+    *) die "unknown option $1" ;;
+  esac
+  case $1 in
+    --host) connection+=("--host=$2") ;;
+    --port) connection+=("--port=$2") ;;
+    --user) connection+=("--username=$2") ;;
+    --maintenance-db) maintenance=$2 ;;
+    --template) template=$2 ;;
+    --log) log=$2 ;;
+  esac
+  shift 2
+done
+
+# The plugin redacts hook output from its errors, so a file is the only trace.
+if [[ -n $log ]]; then
+  if touch -- "$log"; then exec 2>>"$log"; fi
+  printf '%s worktree-db-postgres %s %q\n' "$(date -u +%FT%TZ)" "$phase" "${DB_NAME:-}" >&2
+fi
+
+# Refuse anything the plugin could not have allocated before calling a client.
+valid() {
+  local LC_ALL=C
+  [[ $1 =~ $2 ]]
+}
+db=${DB_NAME:-}
+owner=${WORKTREE_DB_OWNER:-}
+valid "$db" '^wt_[a-z0-9_]{1,60}$' || die "refusing DB_NAME: expected wt_ and up to 60 of a-z, 0-9 and _"
+valid "$owner" '^[A-Za-z0-9_-]{1,128}$' || die "refusing WORKTREE_DB_OWNER: unexpected characters or length"
+receipt="postgres:$db:$owner"
+mark="rex-worktree-ops:$owner"
+if [[ $phase == teardown && ${WORKTREE_DB_RECEIPT:-} != "$receipt" ]]; then
+  die "the receipt does not match $db and this registration; keeping the database"
+fi
+command -v psql >/dev/null || die "psql was not found"
+
+# An unreachable server must fail well before git_timeout kills the hook.
+export PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-3}
+
+# Runs the script on stdin. psql expands :"name" and :'name' there, not in -c.
+run_psql() {
+  psql -X --no-password --quiet --no-align --tuples-only \
+    -v ON_ERROR_STOP=1 -v db="$db" -v mark="$mark" \
+    -v template="$template" -v drop_options="$drop_options" \
+    ${connection[@]+"${connection[@]}"} --dbname="$maintenance" --file=-
+}
+
+if [[ $phase == setup ]]; then
+  outcome=$(run_psql <<'SQL'
+SELECT count(*) > 0 AS present FROM pg_database WHERE datname = :'db' \gset
+\if :present
+  \echo unowned
+\else
+  CREATE DATABASE :"db" TEMPLATE :"template";
+  \set ON_ERROR_STOP off
+  COMMENT ON DATABASE :"db" IS :'mark';
+  \if :ERROR
+    DROP DATABASE :"db";
+    \if :ERROR
+      \echo unmarked
+    \else
+      \echo rolled-back
+    \endif
+  \else
+    \echo created
+  \endif
+\endif
+SQL
+  ) || die "setup of $db failed; if CREATE DATABASE had started, check for a $db without an ownership comment"
+  case $outcome in
+    created) printf '{"status":"created","receipt":"%s"}\n' "$receipt" ;;
+    unowned) printf '{"status":"unowned"}\n' ;;
+    rolled-back) die "could not mark $db, so it was dropped again" ;;
+    unmarked) die "could not mark $db or drop it again; drop it by hand" ;;
+    *) die "unexpected psql output during setup of $db" ;;
+  esac
+  exit 0
+fi
+
+# The dev pane is still open at this point, so a plain DROP DATABASE would be
+# refused while its server holds a connection. FORCE disconnects it.
+outcome=$(run_psql <<'SQL'
+SELECT count(*) > 0 AS present,
+       coalesce(bool_or(shobj_description(oid, 'pg_database') = :'mark'), false) AS owned
+  FROM pg_database WHERE datname = :'db' \gset
+\if :present
+  \if :owned
+    DROP DATABASE :"db" :drop_options;
+    \echo dropped
+  \else
+    \echo mismatch
+  \endif
+\else
+  \echo absent
+\endif
+SQL
+) || die "teardown of $db failed; the database was not confirmed dropped"
+case $outcome in
+  dropped|absent) ;;
+  mismatch) die "$db does not carry this registration's ownership comment; keeping it" ;;
+  *) die "unexpected psql output during teardown of $db" ;;
+esac
