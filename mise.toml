@@ -16,7 +16,7 @@ run = "bash test/install.sh"
 
 [tasks.unit]
 description = "Unit tests and the real-git end-to-end tests (no Rex server needed)"
-run = "luajit test/unit.lua && bash test/git-real.sh"
+run = "luajit test/unit.lua && luajit test/templates.lua && bash test/git-real.sh"
 
 [tasks.test]
 description = "check, install-test, then the smoke tests"
