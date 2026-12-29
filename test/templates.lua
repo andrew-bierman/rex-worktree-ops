@@ -124,6 +124,8 @@ test("an offset outside the block raises and names the env setting", function()
   raises(function() env_of({ env = { API_PORT = "http://localhost:{port_base+10}/" } }) end,
     "env.API_PORT", "{port_base+10}")
   raises(function() env_of({ env = { API_PORT = "{port+" .. ("9"):rep(400) .. "}" } }) end, "env.API_PORT")
+  -- A caller that names no setting still gets the block in the message.
+  raises(function() names.expand("{port+10}", entry_with()) end, "template: {port+10}", "20020-20029")
 end)
 
 test("an offset outside the block raises and names the command role", function()

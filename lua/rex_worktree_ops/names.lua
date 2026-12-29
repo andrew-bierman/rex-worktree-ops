@@ -35,10 +35,11 @@ end
 local function port_at(e, name, offset, where)
   if type(e.port_base) ~= "number" or type(e.port_count) ~= "number" then return nil end
   local n = tonumber(offset)
-  if n >= e.port_count then
+  -- `not n`: a digit run too long to convert is outside any block as well.
+  if not n or n >= e.port_count then
     error(("rex-worktree-ops: %s: {%s+%s} is outside the port block %d-%d of this worktree (offsets 0 to %d)."
       .. " Use a smaller offset, or a larger port_block_size; existing worktrees keep their block"):format(
-      where, name, offset, e.port_base, e.port_base + e.port_count - 1, e.port_count - 1), 0)
+      where or "template", name, offset, e.port_base, e.port_base + e.port_count - 1, e.port_count - 1), 0)
   end
   return ("%d"):format(e.port_base + n)
 end
