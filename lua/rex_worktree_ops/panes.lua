@@ -21,9 +21,12 @@ end
 -- Panes the user opens later (split, new tab) get none of it. Reopening uses
 -- this layout again. No session- or window-level env or hook was found in the
 -- docs or `rex api list`. A shell rc file can also override the variables,
--- since the shell starts inside `env`. All roles share the same PORT.
+-- since the shell starts inside `env`. All roles share the same PORT; a second
+-- service takes {port+N} in `env` or `commands` (docs/TEMPLATES.md).
+-- An offset outside the block raises here, before the callers reserve anything.
 local function pane(cfg, entry, role)
-  local argv = cfg.commands[role] or shell_argv()
+  local configured = cfg.commands[role]
+  local argv = configured and names.expand_argv(configured, entry, "commands." .. role) or shell_argv()
   return rex.layout.block{ -- docs: reference/lua rex.layout.block
     flavor = M.FLAVOR,
     label = M.label(cfg, entry.slug, role),
